@@ -1,0 +1,813 @@
+/* Budget: a private, encrypted, offline budget app.
+ *
+ * Security model
+ * - All budget data is stored as one AES-256-GCM encrypted blob in IndexedDB.
+ * - The key is derived from your passphrase with PBKDF2-SHA256 (600,000 rounds) and a random salt.
+ *   The key is non-extractable and lives only in memory while the app is unlocked.
+ * - The app locks (wipes the key and decrypted data from memory) as soon as it is hidden,
+ *   and after a period of inactivity. While locked, only ciphertext exists anywhere.
+ * - The page cannot talk to any server: Content-Security-Policy sets connect-src 'none'.
+ * - Every save passes a guard that refuses card numbers, sort codes, account numbers and IBANs.
+ * - Sync between devices is by encrypted backup file (for example via iCloud Drive). It is never decrypted outside the app.
+ */
+'use strict';
+
+const APP_VERSION = '1.2.0';
+const DB_NAME = 'vault-budget';
+const KDF_ITER = 600000;
+const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid'];
+const GROUPS = ['Income', 'Fixed', 'Variable essentials', 'Discretionary', 'Debt & BNPL', 'Sinking funds', 'Savings & investing', 'Excluded'];
+const ACCOUNTS = ['Barclays', 'Amex'];
+
+/* ---------- small helpers ---------- */
+const $ = s => document.querySelector(s);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const gbp = new Intl.NumberFormat('en-GB', {style: 'currency', currency: 'GBP'});
+const money = v => (v === null || v === undefined || v === '' || isNaN(v)) ? '' : gbp.format(v);
+const num = v => { if (v === '' || v === null || v === undefined) return null; const n = Number(String(v).replace(/[£,\s]/g, '')); return isFinite(n) ? Math.round(n * 100) / 100 : null; };
+const nowIso = () => new Date().toISOString();
+const newId = () => [...crypto.getRandomValues(new Uint8Array(6))].map(b => b.toString(16).padStart(2, '0')).join('');
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const monthLabel = m => { const [y, mo] = m.split('-').map(Number); return new Date(y, mo - 1, 1).toLocaleDateString('en-GB', {month: 'long', year: 'numeric'}); };
+const addMonths = (m, k) => { const [y, mo] = m.split('-').map(Number); const d = new Date(y, mo - 1 + k, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+const daysBetween = (a, b) => Math.abs((new Date(a) - new Date(b)) / 86400000);
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2600); }
+
+/* ---------- sensitive data: strip and guard ---------- */
+function luhn(d) { let s = 0, alt = false; for (let i = d.length - 1; i >= 0; i--) { let n = +d[i]; if (alt) { n *= 2; if (n > 9) n -= 9; } s += n; alt = !alt; } return s % 10 === 0; }
+// Returns a reason string if the text looks like it holds bank or card details.
+function sensitiveReason(text) {
+  const s = String(text);
+  if (/\b\d{2}[- ]\d{2}[- ]\d{2}\b/.test(s) && !/\b20\d{2}-\d{2}-\d{2}\b/.test(s)) return 'a sort code';
+  if (/\bGB\d{2}\s?[A-Z]{4}(\s?\d){14}\b/i.test(s)) return 'an IBAN';
+  for (const m of s.matchAll(/(?:\d[ -]?){13,19}/g)) { const d = m[0].replace(/\D/g, ''); if (d.length >= 13 && d.length <= 19 && luhn(d)) return 'a card number'; }
+  if (/(?<!\d)\d{8}(?!\d)/.test(s) && !/\b20\d{6}\b/.test(s)) return 'an account number';
+  if (/(?<!\d)\d{6}(?!\d)/.test(s) && /sort/i.test(s)) return 'a sort code';
+  if (/\b(cvv|cvc|security code|passcode|password|pin)\b\s*[:=]?\s*\d/i.test(s)) return 'a security code';
+  return null;
+}
+// Cleans a statement description down to the merchant and a harmless reference.
+function cleanDescription(text) {
+  let s = String(text ?? '');
+  s = s.replace(/sort\s*code\s*\d{2}[- ]?\d{2}[- ]?\d{2}/gi, '').replace(/\b\d{2}-\d{2}-\d{2}\b/g, '').replace(/\baccount\s*(no\.?|number)?\s*\d{4,}/gi, '');
+  const out = [];
+  for (let p of s.split('|').map(x => x.trim())) {
+    const m = p.match(/^(.*?)\bref(?::|\s)\s*(.*)$/i);
+    if (m) {
+      if (m[1].trim()) out.push(m[1].trim());
+      const ref = m[2].trim();
+      if (ref && !/\d/.test(ref)) out.push('Ref ' + ref);
+    } else out.push(p);
+  }
+  s = out.filter(Boolean).join(' | ');
+  s = s.replace(/(?:\d[ -]?){4,}/g, '').replace(/\b(?=\w*\d)(?=\w*[A-Za-z])\w{6,}\b/g, '');
+  return s.replace(/\s{2,}/g, ' ').replace(/^[\s|-]+|[\s|-]+$/g, '');
+}
+function guardData(data) {
+  for (const c of COLLECTIONS) for (const r of data[c] || []) for (const [k, v] of Object.entries(r)) {
+    if (typeof v !== 'string' || k === 'id' || k === 'updatedAt' || /date|month|lastPayment|finalPayment|balancesAsAt|createdAt/i.test(k)) continue;
+    const why = sensitiveReason(v);
+    if (why) return `Blocked: "${v.slice(0, 40)}" looks like ${why}. This app never stores bank or card details.`;
+  }
+  return null;
+}
+
+/* ---------- IndexedDB (stores ciphertext only) ---------- */
+function idb() {
+  return new Promise((res, rej) => { const r = indexedDB.open(DB_NAME, 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+async function kvGet(k) { const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('kv').objectStore('kv').get(k); t.onsuccess = () => res(t.result); t.onerror = () => rej(t.error); }); }
+async function kvPut(k, v) { const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); }
+async function kvDel(k) { const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); }
+
+/* ---------- crypto ----------
+ * Envelope encryption (v2): a random 256-bit data key encrypts the vault. That data key is stored twice,
+ * each copy encrypted ("wrapped"): once with a key from your passphrase, once with a key from your recovery key.
+ * Either one opens the vault. Neither the data key nor the recovery key is ever stored in readable form.
+ */
+const RK_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I
+const RK_ITER = 200000;
+async function deriveKey(secret, salt, iter = KDF_ITER) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(secret.normalize('NFKC')), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter}, base, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
+}
+const normRK = k => String(k).toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/O/g, '0').replace(/I/g, '1');
+function newRecoveryKey() {
+  const b = crypto.getRandomValues(new Uint8Array(25));
+  const k = [...b].map(x => RK_ALPHABET[x & 31]).join(''); // 25 x 5 bits = 125 bits
+  return k.match(/.{5}/g).join('-');
+}
+async function wrapRaw(secret, raw, iter) {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const kek = await deriveKey(secret, salt, iter);
+  const ct = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: enc.encode('vault-budget:wrap')}, kek, raw);
+  return {kdf: 'PBKDF2-SHA256', iter, salt: b64(salt), iv: b64(iv), ct: b64(ct)};
+}
+async function unwrapRaw(secret, w) {
+  const kek = await deriveKey(secret, unb64(w.salt), w.iter);
+  return new Uint8Array(await crypto.subtle.decrypt({name: 'AES-GCM', iv: unb64(w.iv), additionalData: enc.encode('vault-budget:wrap')}, kek, unb64(w.ct)));
+}
+const importDataKey = raw => crypto.subtle.importKey('raw', raw, {name: 'AES-GCM'}, false, ['encrypt', 'decrypt']);
+async function sealWith(key, wraps, obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: enc.encode('vault-budget:v2')}, key, enc.encode(JSON.stringify(obj)));
+  return {format: 'vault-budget', v: 2, wraps, iv: b64(iv), ct: b64(ct)};
+}
+async function unsealWith(key, rec) {
+  const aad = enc.encode(rec.v === 1 ? 'vault-budget:v1' : 'vault-budget:v2');
+  return JSON.parse(dec.decode(await crypto.subtle.decrypt({name: 'AES-GCM', iv: unb64(rec.iv), additionalData: aad}, key, unb64(rec.ct))));
+}
+// Opens any vault record (v1 or v2) with a passphrase or recovery key. Returns {raw, key, state} or throws.
+async function openRecord(rec, secret, useRecovery = false) {
+  if (rec.v === 1) {
+    if (useRecovery) throw new Error('No recovery key exists for this older vault.');
+    const key = await deriveKey(secret, unb64(rec.salt), rec.iter);
+    return {raw: null, key, state: await unsealWith(key, rec)};
+  }
+  const raw = await unwrapRaw(useRecovery ? normRK(secret) : secret, useRecovery ? rec.wraps.rec : rec.wraps.pass);
+  const key = await importDataKey(raw);
+  return {raw, key, state: await unsealWith(key, rec)};
+}
+// Creates a fresh data key, wraps it with the passphrase and a new recovery key.
+async function newEnvelope(pass) {
+  const raw = crypto.getRandomValues(new Uint8Array(32)), rk = newRecoveryKey();
+  const wraps = {pass: await wrapRaw(pass, raw, KDF_ITER), rec: await wrapRaw(normRK(rk), raw, RK_ITER)};
+  return {raw, key: await importDataKey(raw), wraps, rk};
+}
+
+/* ---------- Touch ID / Face ID (WebAuthn passkey with the PRF extension) ----------
+ * The passkey never leaves the Secure Enclave. After Touch ID or Face ID, it returns a secret (PRF output)
+ * that only that passkey can produce. That secret locks a third copy of the data key. No server is involved.
+ */
+const bioAvailable = () => !!window.PublicKeyCredential && window.isSecureContext && location.protocol !== 'file:';
+const bioName = () => /iPhone|iPad/.test(navigator.userAgent) ? 'Face ID' : 'Touch ID';
+async function prfKey(out) {
+  const base = await crypto.subtle.importKey('raw', out, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name: 'HKDF', hash: 'SHA-256', salt: enc.encode('vault-budget:bio'), info: new Uint8Array()}, base, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
+}
+async function bioAssert(credId, prfSalt) {
+  const cred = await navigator.credentials.get({publicKey: {challenge: crypto.getRandomValues(new Uint8Array(32)),
+    allowCredentials: [{type: 'public-key', id: credId}], userVerification: 'required', timeout: 60000, extensions: {prf: {eval: {first: prfSalt}}}}});
+  const r = cred.getClientExtensionResults().prf?.results?.first;
+  if (!r) throw new Error(`This browser cannot unlock with ${bioName()}. Use your passphrase.`);
+  return new Uint8Array(r);
+}
+async function enrollBio() {
+  const prfSalt = crypto.getRandomValues(new Uint8Array(32));
+  const cred = await navigator.credentials.create({publicKey: {rp: {name: 'Budget'},
+    user: {id: crypto.getRandomValues(new Uint8Array(16)), name: 'Budget vault', displayName: 'Budget vault'},
+    challenge: crypto.getRandomValues(new Uint8Array(32)), pubKeyCredParams: [{type: 'public-key', alg: -7}, {type: 'public-key', alg: -257}],
+    authenticatorSelection: {authenticatorAttachment: 'platform', residentKey: 'required', userVerification: 'required'},
+    timeout: 60000, extensions: {prf: {eval: {first: prfSalt}}}}});
+  const ext = cred.getClientExtensionResults().prf;
+  if (!ext || ext.enabled === false) throw new Error(`This browser or device does not support ${bioName()} unlock for web apps yet.`);
+  const out = ext.results?.first ? new Uint8Array(ext.results.first) : await bioAssert(new Uint8Array(cred.rawId), prfSalt);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: enc.encode('vault-budget:wrap')}, await prfKey(out), session.raw);
+  out.fill(0);
+  return {credId: b64(cred.rawId), prfSalt: b64(prfSalt), iv: b64(iv), ct: b64(ct)};
+}
+async function openWithBio(rec) {
+  const w = rec.wraps.bio, out = await bioAssert(unb64(w.credId), unb64(w.prfSalt));
+  const raw = new Uint8Array(await crypto.subtle.decrypt({name: 'AES-GCM', iv: unb64(w.iv), additionalData: enc.encode('vault-budget:wrap')}, await prfKey(out), unb64(w.ct)));
+  out.fill(0);
+  const key = await importDataKey(raw);
+  return {raw, key, state: await unsealWith(key, rec)};
+}
+
+/* ---------- session state (memory only, wiped on lock) ---------- */
+let session = null; // {raw, key, wraps, state:{data, deleted}}
+let view = 'home', subview = {};
+let lastActivity = Date.now();
+
+function emptyState() { const data = {}; COLLECTIONS.forEach(c => data[c] = []); return {data, deleted: {}}; }
+const D = () => session.state.data;
+const settings = () => D().settings[0] || {};
+
+async function persist() {
+  const why = guardData(D());
+  if (why) throw new Error(why);
+  await kvPut('vault', await sealWith(session.key, session.wraps, session.state));
+}
+async function mutate(fn, msg) {
+  const before = JSON.stringify(session.state);
+  try { fn(D()); await persist(); if (msg) toast(msg); }
+  catch (e) { session.state = JSON.parse(before); toast(e.message); }
+  render();
+}
+function touch(r) { r.updatedAt = nowIso(); return r; }
+function removeRecord(coll, id) { D()[coll] = D()[coll].filter(r => r.id !== id); session.state.deleted[id] = nowIso(); }
+
+/* ---------- lock / unlock ---------- */
+function lock(reason) {
+  if (session) { if (session.raw) session.raw.fill(0); session.raw = null; session.key = null; session.state = null; }
+  session = null;
+  document.body.classList.remove('unlocked');
+  $('#root').innerHTML = '';
+  renderLock(reason);
+}
+async function failDelay() {
+  const n = (await kvGet('fails')) || 0;
+  return n >= 3 ? Math.min(2 ** (n - 3), 300) * 1000 : 0;
+}
+async function noteFail() { await kvPut('fails', ((await kvGet('fails')) || 0) + 1); await kvPut('failAt', Date.now()); }
+async function throttled() {
+  const until = (await kvGet('failAt') || 0) + await failDelay();
+  return Date.now() < until ? `Too many attempts. Try again in ${Math.ceil((until - Date.now()) / 1000)} seconds.` : null;
+}
+function enterApp() { navigator.storage?.persist?.().catch(() => {}); lastActivity = Date.now(); document.body.classList.add('unlocked'); view = 'home'; render(); }
+function setSession(o) {
+  COLLECTIONS.forEach(c => o.state.data[c] = o.state.data[c] || []);
+  // Default settings carry an old timestamp so imported or synced settings always win the merge.
+  if (!o.state.data.settings.length) o.state.data.settings.push({id: 'settings', updatedAt: '1970-01-01T00:00:00.000Z', month: todayStr().slice(0, 7), status: 'Provisional', threshold: 50, tolerance: 1, matchWindow: 3, efMonths: 3});
+  session = o;
+}
+
+// Shows a new recovery key once, and asks for the last group back so we know it was saved.
+function showRecoveryKey(rk, then) {
+  session.showingRecovery = true;
+  $('#root').innerHTML = `<div class="lock"><div class="panel"><h1>Save your recovery key</h1>
+    <p>If you forget your passphrase, this key is the only way back in. It is shown once and never stored readably.</p>
+    <p class="rk">${esc(rk)}</p>
+    <p class="small muted">Save it in the Passwords app (or iCloud Keychain) as a note, or write it down and keep it somewhere safe. Do not email it to yourself: that makes your inbox the weak point. Anyone with this key and a copy of your data can open it.</p>
+    <form id="rkForm" autocomplete="off"><label class="small muted">Type the last five characters to confirm you saved it
+      <input id="rkLast" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="5" required></label>
+      <div class="row"><button type="button" id="rkCopy">Copy</button><button class="primary">I have saved it</button></div>
+      <div class="err" id="rkErr"></div></form></div></div>`;
+  $('#rkCopy').onclick = async () => { try { await navigator.clipboard.writeText(rk); toast('Copied. Paste it into Passwords, then copy something else to clear the clipboard.'); } catch { toast('Copy failed. Select and copy it by hand.'); } };
+  $('#rkForm').onsubmit = e => {
+    e.preventDefault();
+    if (normRK($('#rkLast').value) !== normRK(rk).slice(-5)) { $('#rkErr').textContent = 'That does not match the last five characters.'; return; }
+    session.showingRecovery = false; then();
+  };
+}
+
+async function renderLock(msg, mode) {
+  const rec = await kvGet('vault'), exists = !!rec;
+  const recovering = mode === 'recover';
+  const root = $('#root');
+  const passFields = (ph1, ph2) => `<input type="password" id="pass" placeholder="${ph1}" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+      <input type="password" id="pass2" placeholder="${ph2}" autocomplete="new-password" required><p class="muted small">At least 14 characters. Four or more random words works well, for example: lantern copper otter frost.</p>`;
+  root.innerHTML = `<div class="lock"><div class="panel">
+    <h1>${recovering ? 'Reset your passphrase' : exists ? 'Budget is locked' : 'Set up Budget'}</h1>
+    <p class="muted">${recovering ? 'Enter your recovery key and choose a new passphrase. You will be given a new recovery key afterwards.'
+      : exists ? 'Your data is encrypted on this device. Enter your passphrase to open it.'
+      : 'Choose a passphrase. It encrypts everything on this device and in your backups. Next you will get a recovery key: it is the only way back in if you forget the passphrase.'}</p>
+    <form id="lockForm" autocomplete="off">
+      ${recovering ? `<input id="rkIn" placeholder="Recovery key (XXXXX-XXXXX-...)" autocapitalize="characters" autocorrect="off" spellcheck="false" required>${passFields('New passphrase', 'Repeat new passphrase')}`
+        : exists ? '<input type="password" id="pass" placeholder="Passphrase" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>'
+        : passFields('Passphrase', 'Repeat passphrase')}
+      <button class="primary" id="go">${recovering ? 'Reset passphrase' : exists ? 'Unlock' : 'Create encrypted vault'}</button>
+      ${exists && !recovering && rec.wraps?.bio && bioAvailable() ? `<button type="button" id="bioGo">Unlock with ${bioName()}</button>` : ''}
+      <div class="err" id="err">${esc(msg || '')}</div>
+    </form>
+    ${recovering ? '<button class="link" id="back">Back to unlock</button>' : exists ? `<details><summary class="small">Forgotten passphrase</summary>
+      ${rec.v === 1 ? '<p class="small muted">This vault was created before recovery keys existed, so there is no recovery. Unlock it once with your passphrase to get a recovery key.</p>'
+        : '<p class="small muted">Use the recovery key you saved when you set up the app.</p><button id="useRk">Use recovery key</button>'}
+      <p class="small muted">Without either, the only option is to erase this device and restore from a backup.</p><button class="danger" id="erase">Erase this device</button></details>` : ''}
+  </div><p class="muted small">Version ${APP_VERSION}. No data leaves this device unless you export an encrypted backup.</p></div>`;
+  (recovering ? $('#rkIn') : $('#pass')).focus();
+  const newPass = () => {
+    const p = $('#pass').value;
+    if (p.length < 14) throw new Error('Use at least 14 characters.');
+    if (p !== $('#pass2').value) throw new Error('The two passphrases do not match.');
+    return p;
+  };
+  $('#lockForm').onsubmit = async e => {
+    e.preventDefault();
+    const err = $('#err'), btn = $('#go');
+    const t = await throttled(); if (t) { err.textContent = t; return; }
+    btn.disabled = true; err.textContent = 'Working…';
+    try {
+      if (!exists) {
+        const env = await newEnvelope(newPass());
+        setSession({raw: env.raw, key: env.key, wraps: env.wraps, state: emptyState()});
+        await persist();
+        showRecoveryKey(env.rk, enterApp);
+      } else if (recovering) {
+        const p = newPass();
+        let o; try { o = await openRecord(rec, $('#rkIn').value, true); } catch { await noteFail(); throw new Error('That recovery key does not open this vault.'); }
+        await kvPut('fails', 0);
+        const rk = newRecoveryKey();
+        const wraps = {pass: await wrapRaw(p, o.raw, KDF_ITER), rec: await wrapRaw(normRK(rk), o.raw, RK_ITER)};
+        setSession({raw: o.raw, key: o.key, wraps, state: o.state});
+        await persist();
+        showRecoveryKey(rk, enterApp);
+      } else {
+        const p = $('#pass').value;
+        let o; try { o = await openRecord(rec, p); } catch { await noteFail(); throw new Error('Wrong passphrase.'); }
+        await kvPut('fails', 0);
+        if (rec.v === 1) { // upgrade older vault to the recovery-key format
+          const env = await newEnvelope(p);
+          setSession({raw: env.raw, key: env.key, wraps: env.wraps, state: o.state});
+          await persist();
+          return showRecoveryKey(env.rk, enterApp);
+        }
+        setSession({raw: o.raw, key: o.key, wraps: rec.wraps, state: o.state});
+        enterApp();
+      }
+    } catch (ex) { err.textContent = ex.message; btn.disabled = false; }
+  };
+  if ($('#bioGo')) $('#bioGo').onclick = async () => {
+    const err = $('#err'); err.textContent = '';
+    try { const o = await openWithBio(rec); setSession({raw: o.raw, key: o.key, wraps: rec.wraps, state: o.state}); enterApp(); }
+    catch (ex) { err.textContent = ex.name === 'NotAllowedError' ? 'Cancelled. Use your passphrase or try again.' : ex.message; }
+  };
+  if ($('#useRk')) $('#useRk').onclick = () => renderLock('', 'recover');
+  if ($('#back')) $('#back').onclick = () => renderLock();
+  const er = $('#erase');
+  if (er) er.onclick = async () => {
+    if (prompt('This permanently deletes the encrypted data on this device. Type ERASE to confirm.') !== 'ERASE') return;
+    await kvDel('vault'); await kvDel('fails'); await kvDel('failAt'); renderLock('Device erased.');
+  };
+}
+// Lock whenever the app is hidden (app switcher, other tab, screen off) and after inactivity.
+document.addEventListener('visibilitychange', () => {
+  if (!session) return;
+  const grace = (settings().lockGraceSeconds ?? 0) * 1000;
+  if (session.showingRecovery || session.suspendLock) return; // the Touch ID / Face ID sheet or Passwords app can briefly hide the page
+  if (document.hidden) { if (!grace) lock('Locked because the app was hidden.'); else session.hiddenAt = Date.now(); }
+  else if (session.hiddenAt && Date.now() - session.hiddenAt > grace) lock('Locked because the app was hidden.');
+});
+window.addEventListener('pagehide', () => session && lock());
+['pointerdown', 'keydown', 'touchstart', 'scroll'].forEach(ev => addEventListener(ev, () => lastActivity = Date.now(), {passive: true}));
+setInterval(() => { if (session && Date.now() - lastActivity > (settings().autoLockMinutes ?? 5) * 60000) lock('Locked after inactivity.'); }, 15000);
+
+/* ---------- calculations ---------- */
+function catByName(n) { return D().categories.find(c => c.name === n); }
+function mondaysIn(m) { const [y, mo] = m.split('-').map(Number); let n = 0; for (let d = 1; d <= 31; d++) { const x = new Date(y, mo - 1, d); if (x.getMonth() !== mo - 1) break; if (x.getDay() === 1) n++; } return n; }
+function dueThisMonth() {
+  const m = settings().month;
+  const live = p => p.frequency !== 'Complete' && (!p.finalPayment || p.finalPayment >= m) && (catByName(p.category)?.status !== 'Complete');
+  const monthly = D().payments.filter(p => p.day && live(p) && !/weekly/i.test(p.frequency || '')).sort((a, b) => a.day - b.day);
+  const weekly = D().payments.filter(p => live(p) && /weekly/i.test(p.frequency || '')).map(p => ({...p, day: 'Mon', amount: Math.round(p.amount * mondaysIn(m) * 100) / 100, item: `${p.item} × ${mondaysIn(m)}`}));
+  return [...monthly, ...weekly];
+}
+const paidId = (m, pid) => `paid:${m}:${pid}`;
+function isPaid(pid) { const id = paidId(settings().month, pid); return D().paid.some(r => r.id === id && r.paid); }
+function monthLog() { const m = settings().month; return D().log.filter(r => (r.date || '').startsWith(m)); }
+function monthSummary() {
+  const s = settings(), due = dueThisMonth();
+  const paidList = due.filter(p => isPaid(p.id)), paid = paidList.reduce((a, p) => a + p.amount, 0);
+  const outstanding = due.filter(p => !isPaid(p.id)).reduce((a, p) => a + p.amount, 0);
+  const log = monthLog();
+  const logB = log.filter(r => r.account === 'Barclays').reduce((a, r) => a + r.amount, 0);
+  const logA = log.filter(r => r.account === 'Amex').reduce((a, r) => a + r.amount, 0);
+  const amexPaid = paidList.filter(p => /amex/i.test(p.item)).reduce((a, p) => a + p.amount, 0);
+  const expB = (s.barclaysStart || 0) + (s.incomeReceived || 0) - paid - logB;
+  const expA = (s.amexStart || 0) + logA - amexPaid;
+  return {due, paid, outstanding, logB, logA, expB, expA,
+    unloggedB: Math.round((expB - (s.barclaysBalance || 0)) * 100) / 100,
+    unloggedA: Math.round(((s.amexBalance || 0) - expA) * 100) / 100,
+    available: (s.barclaysBalance || 0) - outstanding, amexAvail: (s.amexLimit || 0) - (s.amexBalance || 0)};
+}
+// Statement periods used for averages: the latest 3 per account, leaving out the current month until it is reconciled.
+function periodsBySource() {
+  const st = settings(), cur = st.month ? new Date(st.month + '-01').toLocaleDateString('en-GB', {month: 'short'}) : null;
+  const last = {}; for (const t of D().transactions) { const k = t.account + '|' + t.period; if (!last[k] || t.date > last[k]) last[k] = t.date; }
+  const m = {};
+  for (const [k, d] of Object.entries(last)) { const [a, p] = k.split('|'); if (p === cur && st.status !== 'Reconciled') continue; (m[a] ||= []).push([p, d]); }
+  for (const a in m) m[a] = new Set(m[a].sort((x, y) => x[1].localeCompare(y[1])).slice(-3).map(x => x[0]));
+  return m;
+}
+function budgetRows() {
+  const per = periodsBySource(), allPeriods = [...new Set(Object.values(per).flatMap(x => [...x]))];
+  const order = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  allPeriods.sort((a, b) => (order.indexOf(a) - order.indexOf(b)) || a.localeCompare(b));
+  const tol = settings().tolerance ?? 1;
+  return D().categories.map(c => {
+    const tx = D().transactions.filter(t => t.category === c.name && per[t.account]?.has(t.period));
+    const sign = c.group === 'Income' ? -1 : 1;
+    const byPeriod = {}; tx.forEach(t => byPeriod[t.period] = (byPeriod[t.period] || 0) + sign * t.amount);
+    let avg = 0; const srcs = [...new Set(tx.map(t => t.account))];
+    srcs.forEach(s => avg += tx.filter(t => t.account === s).reduce((a, t) => a + sign * t.amount, 0) / (per[s]?.size || 1));
+    const variance = avg - (c.budget || 0);
+    const flag = Math.abs(variance) > 50 && Math.abs(variance) > 0.1 * Math.abs(c.budget || 0);
+    const checks = (c.expected && c.status !== 'Complete') ? allPeriods.filter(p => per.Barclays?.has(p)).map(p => {
+      const a = byPeriod[p] || 0, d = a - c.expected;
+      return {p, s: a === 0 ? 'Missing' : Math.abs(d) <= tol ? 'OK' : d > 0 ? `Over ${money(d)}` : `Under ${money(-d)}`};
+    }) : [];
+    return {c, byPeriod, avg, variance, flag, checks};
+  });
+}
+function reconcile() {
+  const s = settings(), m = s.month, tol = s.tolerance ?? 1, win = s.matchWindow ?? 3;
+  const log = monthLog(), stmt = D().transactions.filter(t => (t.date || '').startsWith(m));
+  const used = new Set(), matched = [], unmatched = [];
+  for (const l of log) {
+    const hit = stmt.find(t => !used.has(t.id) && t.account === l.account && Math.abs(t.amount - l.amount) <= tol && daysBetween(t.date, l.date) <= win);
+    if (hit) { used.add(hit.id); matched.push([l, hit]); } else unmatched.push(l);
+  }
+  const scheduledCats = new Set(D().payments.map(p => p.category).filter(Boolean));
+  const notLogged = stmt.filter(t => !used.has(t.id) && t.amount >= (s.threshold ?? 50) && ['Discretionary', 'Variable essentials'].includes(t.group) && !scheduledCats.has(t.category));
+  return {log, stmt, matched, unmatched, notLogged, hasStatement: stmt.length > 0};
+}
+
+/* ---------- rendering ---------- */
+const TABS = [['home', 'Home'], ['log', 'This month'], ['budget', 'Budget'], ['tx', 'Transactions'], ['debts', 'Debts'], ['more', 'More']];
+function render() {
+  if (!session) return;
+  const s = settings();
+  const statusChip = s.month ? `<span class="chip ${s.status === 'Reconciled' ? 'ok' : 'warn'} status">${esc(monthLabel(s.month))}: ${esc(s.status || 'Provisional')}</span>` : '';
+  const body = {home: vHome, log: vLog, budget: vBudget, tx: vTx, debts: vDebts, more: vMore}[view]();
+  $('#root').innerHTML = `<nav class="tabs">${TABS.map(([k, l]) => `<button data-tab="${k}" class="${view === k ? 'on' : ''}">${l}</button>`).join('')}</nav>
+    <div class="wrap"><header class="top"><div>${statusChip}</div><button class="link" data-act="lock" title="Lock now">Lock</button></header>${body}</div>`;
+  document.querySelectorAll('.bar > i[data-w]').forEach(i => i.style.width = Math.min(100, Math.max(0, +i.dataset.w)) + '%');
+}
+
+function kpi(label, value, cls = '') { return `<div class="kpi"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div></div>`; }
+
+function vHome() {
+  const s = settings();
+  if (!D().categories.length) return `<h1>Welcome</h1><div class="panel"><p>Your vault is empty. Import your starting data (the seed file I prepared from your workbook) or an encrypted backup from your other device.</p>
+    <button class="primary" data-act="goImport">Import data</button></div>`;
+  const ms = monthSummary(), rows = budgetRows();
+  const spendGroups = ['Fixed', 'Variable essentials', 'Discretionary', 'Debt & BNPL', 'Sinking funds'];
+  const spend = rows.filter(r => spendGroups.includes(r.c.group)).reduce((a, r) => a + r.avg, 0);
+  const saved = rows.filter(r => r.c.group === 'Savings & investing').reduce((a, r) => a + r.avg, 0);
+  const income = rows.filter(r => r.c.group === 'Income').reduce((a, r) => a + r.avg, 0);
+  const debt = D().debts.reduce((a, d) => a + (d.balance || 0), 0);
+  const essentials = rows.filter(r => ['Fixed', 'Variable essentials'].includes(r.c.group)).reduce((a, r) => a + r.avg, 0);
+  const ef = essentials ? (s.rainyDay || 0) / essentials : 0;
+  return `<h1>${esc(monthLabel(s.month))}</h1>
+  <p class="muted small">Balances as at ${esc(s.balancesAsAt || 'not set')}. Update them in More, Settings.</p>
+  <div class="grid">${kpi('Barclays balance', money(s.barclaysBalance))}${kpi('Still to go out', money(ms.outstanding))}
+    ${kpi('Available after bills', money(ms.available), ms.available < 0 ? 'neg' : 'pos')}${kpi('Amex balance', money(s.amexBalance))}
+    ${kpi('Unlogged spend (Barclays)', money(ms.unloggedB), Math.abs(ms.unloggedB) > 1 ? 'warn' : '')}${kpi('Unlogged spend (Amex)', money(ms.unloggedA), Math.abs(ms.unloggedA) > 1 ? 'warn' : '')}</div>
+  ${ms.available < 0 ? `<p class="small warn">Available is negative because salary is not counted until it lands. Add it under This month when it arrives.</p>` : ''}
+  <h2>Due this month</h2>
+  <div class="panel scroll"><table><tr><th>Day</th><th>Item</th><th class="num">Amount</th><th>Paid</th></tr>
+  ${ms.due.map(p => `<tr><td>${esc(p.day)}</td><td>${esc(p.item)}</td><td class="num">${money(p.amount)}</td><td><input type="checkbox" data-act="paid" data-id="${p.id}" ${isPaid(p.id) ? 'checked' : ''} aria-label="Paid"></td></tr>`).join('')}
+  <tr><th></th><th>Paid ${money(ms.paid)}</th><th class="num">${money(ms.paid + ms.outstanding)}</th><th></th></tr></table></div>
+  <h2>Monthly picture (average of statement months)</h2>
+  <div class="grid">${kpi('Net income', money(income))}${kpi('Spending', money(spend))}${kpi('Saved', money(saved))}
+    ${kpi('Savings rate', income ? Math.round(saved / income * 1000) / 10 + '%' : '')}${kpi('Debt left (known)', money(debt))}${kpi('Emergency fund (months of fixed + essentials)', ef.toFixed(1), ef < (s.efMonths || 3) ? 'warn' : 'pos')}</div>`;
+}
+
+function vLog() {
+  const s = settings(), ms = monthSummary(), log = monthLog().sort((a, b) => a.date.localeCompare(b.date));
+  const cats = D().categories.filter(c => c.group !== 'Income').map(c => c.name);
+  const due = ms.due; const paidCat = {}; due.filter(p => isPaid(p.id)).forEach(p => paidCat[p.category] = (paidCat[p.category] || 0) + p.amount);
+  const logCat = {}; log.forEach(l => logCat[l.category] = (logCat[l.category] || 0) + l.amount);
+  return `<h1>This month</h1><p class="muted small">Log one-off spends over ${money(s.threshold)}. Scheduled payments are ticked on Home. Smaller spends are picked up from the statement.</p>
+  <div class="panel"><form id="logForm" class="form" autocomplete="off">
+    <label>Date<input type="date" name="date" value="${todayStr()}" required></label>
+    <label>Account<select name="account">${ACCOUNTS.map(a => `<option>${a}</option>`).join('')}</select></label>
+    <label>Item<input name="item" placeholder="e.g. Christmas gifts, John Lewis" maxlength="80" required autocorrect="off"></label>
+    <label>Amount (£)<input name="amount" inputmode="decimal" placeholder="85.00" required></label>
+    <label>Category<select name="category">${cats.map(c => `<option ${c === 'Shopping' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
+    <button class="primary">Add</button></form></div>
+  <div class="panel scroll"><table><tr><th>Date</th><th>Account</th><th>Item</th><th class="num">Amount</th><th>Category</th><th></th></tr>
+  ${log.map(l => `<tr><td>${esc(l.date.slice(8))}/${esc(l.date.slice(5, 7))}</td><td>${esc(l.account)}</td><td>${esc(l.item)}</td><td class="num">${money(l.amount)}</td><td class="small">${esc(l.category)}</td><td><button class="link" data-act="delLog" data-id="${l.id}" aria-label="Delete">✕</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">Nothing logged yet.</td></tr>'}</table></div>
+  <h2>Balance check</h2>
+  <div class="panel"><form id="balForm" class="form" autocomplete="off">
+    <label>Barclays balance today<input name="barclaysBalance" inputmode="decimal" value="${s.barclaysBalance ?? ''}"></label>
+    <label>Amex balance today<input name="amexBalance" inputmode="decimal" value="${s.amexBalance ?? ''}"></label>
+    <label>Income received this month<input name="incomeReceived" inputmode="decimal" value="${s.incomeReceived ?? ''}"></label>
+    <button>Update</button></form>
+    <p class="small">Barclays: expected ${money(ms.expB)}, unlogged <b class="${Math.abs(ms.unloggedB) > 1 ? 'warn' : ''}">${money(ms.unloggedB)}</b>. Amex: expected ${money(ms.expA)}, unlogged <b class="${Math.abs(ms.unloggedA) > 1 ? 'warn' : ''}">${money(ms.unloggedA)}</b>.</p>
+    <p class="muted small">Unlogged spend is money gone that neither a ticked payment nor your log explains. A negative figure usually means the balance above has not been updated since you logged or ticked something.</p></div>
+  <h2>Month to date by category</h2>
+  <div class="panel scroll"><table><tr><th>Category</th><th class="num">Budget</th><th class="num">So far</th><th class="num">Left</th><th></th></tr>
+  ${D().categories.filter(c => !['Income', 'Excluded'].includes(c.group) && (c.budget || paidCat[c.name] || logCat[c.name])).map(c => {
+    const so = (paidCat[c.name] || 0) + (logCat[c.name] || 0), left = (c.budget || 0) - so;
+    return `<tr><td>${esc(c.name)}</td><td class="num">${money(c.budget)}</td><td class="num">${money(so)}</td><td class="num ${left < 0 ? 'neg' : ''}">${money(left)}</td><td><div class="bar"><i data-w="${c.budget ? so / c.budget * 100 : 0}" class="${left < 0 ? 'over' : ''}"></i></div></td></tr>`;
+  }).join('')}</table></div>`;
+}
+
+function vBudget() {
+  const rows = budgetRows(), periods = [...new Set(rows.flatMap(r => Object.keys(r.byPeriod)))];
+  const order = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']; periods.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  const totals = {}; rows.forEach(r => { const t = totals[r.c.group] ||= {b: 0, a: 0}; t.b += r.c.status === 'Complete' ? 0 : (r.c.budget || 0); t.a += r.avg; });
+  return `<h1>Budget vs actual</h1><p class="muted small">Average uses the statement months held for each account. Flag means more than 10% and more than £50 off budget. Edit budget, expected and status directly.</p>
+  <div class="panel scroll"><table><tr><th>Category</th><th class="num">Budget</th><th class="num">Expected</th><th>Status</th>${periods.map(p => `<th class="num">${esc(p)}</th>`).join('')}<th class="num">Avg</th><th class="num">Var</th><th>Checks</th></tr>
+  ${GROUPS.filter(g => rows.some(r => r.c.group === g)).map(g => `<tr><th colspan="${7 + periods.length}">${esc(g)}</th></tr>` + rows.filter(r => r.c.group === g).map(r => `<tr>
+    <td>${esc(r.c.name)}${r.c.note ? `<div class="muted small">${esc(r.c.note)}</div>` : ''}</td>
+    <td class="num"><input class="n" data-edit="categories" data-id="${r.c.id}" data-f="budget" data-t="num" value="${r.c.budget ?? ''}" inputmode="decimal"></td>
+    <td class="num"><input class="n" data-edit="categories" data-id="${r.c.id}" data-f="expected" data-t="num" value="${r.c.expected ?? ''}" inputmode="decimal"></td>
+    <td><select data-edit="categories" data-id="${r.c.id}" data-f="status">${['Active', 'Complete'].map(o => `<option ${r.c.status === o ? 'selected' : ''}>${o}</option>`).join('')}</select></td>
+    ${periods.map(p => `<td class="num">${r.byPeriod[p] !== undefined ? money(r.byPeriod[p]) : ''}</td>`).join('')}
+    <td class="num">${money(r.avg)}</td><td class="num ${r.flag ? 'warn' : ''}">${money(r.variance)}</td>
+    <td>${r.checks.map(k => `<span class="chip ${k.s === 'OK' ? 'ok' : k.s === 'Missing' ? 'bad' : 'warn'}">${esc(k.p)} ${esc(k.s)}</span>`).join(' ')}</td></tr>`).join('')).join('')}
+  </table></div>
+  <h2>Totals by group</h2><div class="panel scroll"><table><tr><th>Group</th><th class="num">Budget</th><th class="num">Avg actual</th><th class="num">Variance</th></tr>
+  ${Object.entries(totals).map(([g, t]) => `<tr><td>${esc(g)}</td><td class="num">${money(t.b)}</td><td class="num">${money(t.a)}</td><td class="num">${money(t.a - t.b)}</td></tr>`).join('')}</table></div>
+  <details class="panel"><summary>Add a category</summary><form id="catForm" class="form" autocomplete="off">
+    <label>Name<input name="name" required maxlength="60"></label><label>Group<select name="group">${GROUPS.map(g => `<option>${g}</option>`).join('')}</select></label>
+    <label>Monthly budget<input name="budget" inputmode="decimal"></label><button>Add</button></form></details>`;
+}
+
+function vTx() {
+  const f = subview.tx || {period: '', q: ''};
+  const periods = [...new Set(D().transactions.map(t => t.period))];
+  const cats = D().categories.map(c => c.name);
+  let list = D().transactions.filter(t => (!f.period || t.period === f.period) && (!f.q || (t.description + ' ' + t.category).toLowerCase().includes(f.q.toLowerCase())));
+  list = list.sort((a, b) => b.date.localeCompare(a.date));
+  return `<h1>Transactions</h1><p class="muted small">Positive is money out, negative is money in. Change a category and the budget updates. Descriptions are stripped of account numbers and references on import.</p>
+  <div class="row"><select id="fPeriod"><option value="">All months</option>${periods.map(p => `<option ${f.period === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select>
+  <input id="fQ" placeholder="Search" value="${esc(f.q)}" autocorrect="off"><span class="muted small">${list.length} shown</span></div>
+  <div class="panel scroll"><table><tr><th>Date</th><th>Acct</th><th>Description</th><th class="num">Amount</th><th>Category</th></tr>
+  ${list.slice(0, 400).map(t => `<tr><td class="small">${esc(t.date)}</td><td class="small">${esc(t.account)}</td><td>${esc(t.description)}</td><td class="num">${money(t.amount)}</td>
+    <td><select data-edit="transactions" data-id="${t.id}" data-f="category">${(cats.includes(t.category) ? cats : [t.category, ...cats]).map(c => `<option ${c === t.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></td></tr>`).join('')}</table></div>`;
+}
+
+function vDebts() {
+  const m = settings().month;
+  const rows = D().debts.map(d => {
+    const left = d.balance && d.monthly ? Math.ceil(d.balance / d.monthly - 1e-9) : null;
+    return {d, left, last: left ? addMonths(m, left - 1) : null};
+  });
+  const horizon = 12, proj = [];
+  for (let i = 0; i < horizon; i++) proj.push(rows.reduce((a, r) => a + (r.d.balance && r.d.monthly ? Math.max(0, r.d.balance - r.d.monthly * (i + 1)) : (r.d.balance || 0)), 0));
+  const max = Math.max(...proj, 1);
+  return `<h1>Debts and finance plans</h1><p class="muted small">Balances you key in. Projection assumes 0% interest and the monthly amount shown. Never enter agreement or account numbers here.</p>
+  <div class="panel scroll"><table><tr><th>Debt</th><th>Paid from</th><th class="num">Monthly</th><th class="num">Due day</th><th class="num">Balance</th><th class="num">Left</th><th>Final</th><th></th></tr>
+  ${rows.map(({d, left, last}) => `<tr><td><input data-edit="debts" data-id="${d.id}" data-f="name" value="${esc(d.name)}">${d.note ? `<div class="muted small">${esc(d.note)}</div>` : ''}</td>
+    <td><input data-edit="debts" data-id="${d.id}" data-f="lender" value="${esc(d.lender)}"></td>
+    <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="monthly" data-t="num" value="${d.monthly ?? ''}" inputmode="decimal"></td>
+    <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="dueDay" data-t="num" value="${d.dueDay ?? ''}" inputmode="numeric"></td>
+    <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="balance" data-t="num" value="${d.balance ?? ''}" placeholder="needed" inputmode="decimal"></td>
+    <td class="num">${left ?? ''}</td><td>${last ? esc(monthLabel(last)) : ''}</td><td><button class="link" data-act="del" data-coll="debts" data-id="${d.id}" aria-label="Delete">✕</button></td></tr>`).join('')}
+  <tr><th colspan="4">Total</th><th class="num">${money(rows.reduce((a, r) => a + (r.d.balance || 0), 0))}</th><th colspan="3"></th></tr></table>
+  <button data-act="add" data-coll="debts">Add debt</button></div>
+  <h2>Projected total balance</h2><div class="panel"><table>${proj.map((v, i) => `<tr><td class="small">${esc(monthLabel(addMonths(m, i)))}</td><td class="num">${money(v)}</td><td width="60%"><div class="bar"><i data-w="${v / max * 100}"></i></div></td></tr>`).join('')}</table></div>`;
+}
+
+function simpleTable(coll, cols, addLabel) {
+  return `<div class="panel scroll"><table><tr>${cols.map(c => `<th class="${c.t === 'num' ? 'num' : ''}">${esc(c.l)}</th>`).join('')}<th></th></tr>
+  ${D()[coll].map(r => `<tr>${cols.map(c => `<td class="${c.t === 'num' ? 'num' : ''}">${c.ro ? esc(c.ro(r)) : c.opts ? `<select data-edit="${coll}" data-id="${r.id}" data-f="${c.f}">${c.opts.map(o => `<option ${r[c.f] === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>` : `<input class="${c.t === 'num' ? 'n' : ''}" data-edit="${coll}" data-id="${r.id}" data-f="${c.f}" ${c.t ? `data-t="${c.t}" inputmode="decimal"` : ''} value="${esc(r[c.f] ?? '')}">`}</td>`).join('')}
+  <td><button class="link" data-act="del" data-coll="${coll}" data-id="${r.id}" aria-label="Delete">✕</button></td></tr>`).join('')}</table>
+  <button data-act="add" data-coll="${coll}">${esc(addLabel)}</button></div>`;
+}
+
+function vMore() {
+  const sv = subview.more || 'reconcile';
+  const tabs = [['reconcile', 'Reconcile'], ['payments', 'Payment calendar'], ['subs', 'Subscriptions'], ['sinking', 'Sinking funds'], ['history', 'History'], ['import', 'Import'], ['sync', 'Backup and sync'], ['settings', 'Settings'], ['security', 'Security']];
+  const head = `<div class="sub">${tabs.map(([k, l]) => `<button data-sub="${k}" class="${sv === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+  return head + ({reconcile: vReconcile, payments: vPayments, subs: vSubs, sinking: vSinking, history: vHistory, import: vImport, sync: vSync, settings: vSettings, security: vSecurity}[sv])();
+}
+function vReconcile() {
+  const s = settings(), r = reconcile();
+  const tbl = (rows, f) => rows.length ? `<table>${rows.map(f).join('')}</table>` : '<p class="muted small">None.</p>';
+  return `<h1>Reconcile ${esc(monthLabel(s.month))}</h1>
+  <p class="muted small">When the statement for this month is imported, your log is matched to it: same account, amount within ${money(s.tolerance ?? 1)}, date within ${s.matchWindow ?? 3} days.</p>
+  <div class="grid">${kpi('One-offs logged', r.log.length)}${kpi('Matched', r.matched.length, 'pos')}${kpi(r.hasStatement ? 'Logged, not on statement' : 'Awaiting statement', r.unmatched.length, r.hasStatement && r.unmatched.length ? 'warn' : '')}${kpi('On statement, not logged', r.notLogged.length, r.notLogged.length ? 'warn' : '')}${kpi('Statement lines this month', r.stmt.length)}</div>
+  <h2>Logged but not on the statement</h2><div class="panel">${tbl(r.hasStatement ? r.unmatched : [], l => `<tr><td>${esc(l.date)}</td><td>${esc(l.account)}</td><td>${esc(l.item)}</td><td class="num">${money(l.amount)}</td></tr>`)}</div>
+  <h2>On the statement, not logged (over ${money(s.threshold)})</h2><div class="panel">${tbl(r.notLogged, t => `<tr><td>${esc(t.date)}</td><td>${esc(t.account)}</td><td>${esc(t.description)}</td><td class="num">${money(t.amount)}</td></tr>`)}</div>
+  <div class="row"><button data-act="setStatus" data-v="${s.status === 'Reconciled' ? 'Provisional' : 'Reconciled'}">Mark ${s.status === 'Reconciled' ? 'Provisional' : 'Reconciled'}</button>
+  <button data-act="rollover">Start ${esc(monthLabel(addMonths(s.month, 1)))}</button></div>
+  <p class="muted small">Starting the next month carries today's balances forward as the opening balances and clears the Paid ticks for the new month. The old month's log and ticks are kept.</p>`;
+}
+const vPayments = () => `<h1>Payment calendar</h1><p class="muted small">What leaves the current account each month. Items with a day show on Home. Final payment is a month (YYYY-MM).</p>` +
+  simpleTable('payments', [{l: 'Day', f: 'day', t: 'num'}, {l: 'Item', f: 'item'}, {l: 'Amount', f: 'amount', t: 'num'}, {l: 'Frequency', f: 'frequency', opts: ['Monthly', 'Weekly (Mon)', 'Complete']}, {l: 'Final payment', f: 'finalPayment'}, {l: 'Category', f: 'category', opts: ['', ...D().categories.map(c => c.name)]}], 'Add payment');
+const vSubs = () => { const t = D().subscriptions.reduce((a, s) => a + (s.monthly || 0), 0); return `<h1>Subscriptions</h1><p class="muted small">${money(t)} a month, ${money(t * 12)} a year.</p>` +
+  simpleTable('subscriptions', [{l: 'Item', f: 'name'}, {l: 'Paid by', f: 'paidBy'}, {l: 'Monthly', f: 'monthly', t: 'num'}, {l: 'Annual', ro: r => money((r.monthly || 0) * 12)}, {l: 'Keep?', f: 'keep', opts: ['', 'Y', 'N']}], 'Add subscription'); };
+const vSinking = () => `<h1>Sinking funds</h1><p class="muted small">Irregular and annual costs spread monthly.</p>` +
+  simpleTable('sinking', [{l: 'Item', f: 'name'}, {l: 'Annual', f: 'annual', t: 'num'}, {l: 'Monthly', f: 'monthly', t: 'num'}, {l: 'Note', f: 'note'}], 'Add fund');
+const vHistory = () => `<h1>History</h1><p class="muted small">From your original tracker, corrected.</p>` +
+  simpleTable('history', [{l: 'Month', f: 'month'}, {l: 'Outgoings', f: 'outgoings', t: 'num'}, {l: 'Savings', f: 'savings', t: 'num'}, {l: 'Note', f: 'note'}], 'Add month');
+
+function vImport() {
+  return `<h1>Import</h1>
+  <div class="panel"><h2>Starting data or encrypted backup</h2><p class="small">Pick the seed file (budget-seed.json) or an encrypted backup from your other device. Records are merged: the newer edit wins.</p>
+    <input type="file" id="fileImport" accept=".json,application/json"></div>
+  <div class="panel"><h2>Statement CSV</h2><p class="small">For a bank or Amex CSV export. Only date, description, amount and category are kept. Account numbers, sort codes, card numbers and references are stripped before anything is saved, and a row that still looks sensitive is refused.</p>
+    <div class="form"><label>Account<select id="csvAcct">${ACCOUNTS.map(a => `<option>${a}</option>`).join('')}</select></label>
+    <label>Statement month label<input id="csvPeriod" placeholder="e.g. Dec"></label>
+    <label>File<input type="file" id="csvFile" accept=".csv,text/csv"></label></div>
+    <div id="csvPreview"></div></div>
+  <p class="muted small">PDF statements: share them with me in the project as now, and I'll return a stripped CSV for this screen. In-app PDF reading is not in this version.</p>`;
+}
+function vSync() {
+  const s = settings();
+  return `<h1>Backup and sync</h1>
+  <div class="panel"><p><b>How sync works in this version.</b> Export an encrypted backup on one device, save it to iCloud Drive, then Import it on the other device. The two copies are merged record by record and the newer edit wins. The file is encrypted with your passphrase, so iCloud only ever holds ciphertext.</p>
+    <p class="small muted">Last export: ${esc(s.lastExport || 'never')}.</p>
+    <button class="primary" data-act="export">Export encrypted backup</button></div>
+  <div class="panel"><h2>Restore or merge</h2><p class="small">Use Import, then pick the backup file. If it was made with a different passphrase you will be asked for it.</p><button data-sub="import">Go to Import</button></div>`;
+}
+function vSettings() {
+  const s = settings();
+  const f = (l, k, t = 'num') => `<label>${esc(l)}<input name="${k}" ${t === 'num' ? 'inputmode="decimal"' : ''} value="${esc(s[k] ?? '')}"></label>`;
+  return `<h1>Settings</h1><div class="panel"><form id="setForm" class="form" autocomplete="off">
+    ${f('Net monthly income', 'income')}${f('Barclays balance', 'barclaysBalance')}${f('Amex balance', 'amexBalance')}${f('Amex credit limit', 'amexLimit')}
+    <label>Balances as at<input type="date" name="balancesAsAt" value="${esc(s.balancesAsAt || '')}"></label>
+    ${f('Barclays at start of month', 'barclaysStart')}${f('Amex at start of month', 'amexStart')}${f('Rainy Day Saver balance', 'rainyDay')}
+    ${f('Log one-offs over (£)', 'threshold')}${f('Payment check tolerance (£)', 'tolerance')}${f('Match window (days)', 'matchWindow')}${f('Emergency fund target (months)', 'efMonths')}
+    <button class="primary">Save</button></form></div>`;
+}
+function vSecurity() {
+  const s = settings();
+  return `<h1>Security</h1>
+  <div class="panel"><p class="small">Encryption: AES-256-GCM. A random data key is locked by your passphrase (PBKDF2-SHA256, ${KDF_ITER.toLocaleString()} rounds) and separately by your recovery key. The app has no network access. It locks when hidden and after inactivity, wiping the key and decrypted data from memory.</p>
+  <form id="lockSet" class="form"><label>Auto-lock after (minutes)<input name="autoLockMinutes" inputmode="numeric" value="${s.autoLockMinutes ?? 5}"></label>
+    <label>Grace when switching apps (seconds, 0 = lock immediately)<input name="lockGraceSeconds" inputmode="numeric" value="${s.lockGraceSeconds ?? 0}"></label><button>Save</button></form></div>
+  <div class="panel"><h2>Change passphrase</h2><form id="pwForm" class="form" autocomplete="off">
+    <label>Current<input type="password" name="cur" autocomplete="current-password" required></label>
+    <label>New (14+ characters)<input type="password" name="n1" autocomplete="new-password" required></label>
+    <label>Repeat new<input type="password" name="n2" autocomplete="new-password" required></label><button>Change</button></form>
+    <p class="muted small">Backups made before the change still open with the old passphrase or your recovery key. Export a fresh backup afterwards.</p></div>
+  <div class="panel"><h2>${bioAvailable() ? bioName() : 'Touch ID / Face ID'}</h2>
+    ${!bioAvailable() ? '<p class="small">Available when the app is opened from its web address, not from a file.</p>'
+      : session.wraps.bio ? `<p class="small">On. ${bioName()} unlocks this device. Your passphrase still works.</p><button data-act="bioOff">Turn off</button>`
+      : `<p class="small">Unlock with ${bioName()} instead of typing your passphrase on this device. This makes your device passcode, and your Apple Account if passkeys sync through iCloud Keychain, as strong as your protection here.</p><button data-act="bioOn">Turn on</button>`}</div>
+  <div class="panel"><h2>Recovery key</h2><p class="small">Lost it, or think someone has seen it? Make a new one. The old one stops working on this device straight away, and in new backups. Older backup files still open with the old key.</p>
+    <button data-act="newRk">Make a new recovery key</button></div>
+  <div class="panel"><h2>Erase</h2><p class="small">Delete the encrypted vault from this device.</p><button class="danger" data-act="wipe">Erase this device</button></div>`;
+}
+
+/* ---------- import / export / merge ---------- */
+function merge(incoming) {
+  const st = session.state, inDel = incoming.deleted || {};
+  for (const [id, ts] of Object.entries(inDel)) if (!st.deleted[id] || st.deleted[id] < ts) st.deleted[id] = ts;
+  let added = 0, updated = 0;
+  for (const c of COLLECTIONS) {
+    const map = new Map(st.data[c].map(r => [r.id, r]));
+    for (const r of incoming.data[c] || []) {
+      if (c === 'transactions' && typeof r.description === 'string') r.description = cleanDescription(r.description);
+      const cur = map.get(r.id);
+      if (!cur) { map.set(r.id, r); added++; } else if ((r.updatedAt || '') > (cur.updatedAt || '')) { map.set(r.id, r); updated++; }
+    }
+    st.data[c] = [...map.values()].filter(r => !(st.deleted[r.id] && st.deleted[r.id] >= (r.updatedAt || '')));
+  }
+  return {added, updated};
+}
+async function importFile(file) {
+  const text = await file.text();
+  let obj; try { obj = JSON.parse(text); } catch { return toast('That file is not a seed or backup file.'); }
+  let incoming;
+  if (obj.format === 'vault-budget-seed') incoming = {data: obj.data, deleted: {}};
+  else if (obj.format === 'vault-budget') {
+    try { incoming = await unsealWith(session.key, obj); }
+    catch {
+      const p = prompt('This backup was made with a different passphrase (for example on your other device). Enter that passphrase, or its recovery key.');
+      if (!p) return;
+      try { incoming = (await openRecord(obj, p)).state; }
+      catch { try { incoming = (await openRecord(obj, p, true)).state; } catch { return toast('That does not open this backup.'); } }
+    }
+  } else return toast('Unrecognised file.');
+  const before = JSON.stringify(session.state);
+  try {
+    const r = merge(incoming); await persist();
+    toast(`Imported: ${r.added} new, ${r.updated} updated.${obj.format === 'vault-budget-seed' ? ' Now delete the seed file: it is not encrypted.' : ''}`);
+  } catch (e) { session.state = JSON.parse(before); toast(e.message); }
+  view = 'home'; render();
+}
+async function exportBackup() {
+  settings().lastExport = new Date().toLocaleString('en-GB'); touch(settings());
+  await persist();
+  const rec = await sealWith(session.key, session.wraps, session.state);
+  const name = `budget-backup-${todayStr()}.json`;
+  const blob = new Blob([JSON.stringify(rec)], {type: 'application/json'});
+  const file = new File([blob], name, {type: 'application/json'});
+  if (navigator.canShare && navigator.canShare({files: [file]}) && /iPhone|iPad|Android/i.test(navigator.userAgent)) {
+    try { await navigator.share({files: [file], title: 'Budget backup'}); return render(); } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  toast('Encrypted backup saved. Move it to iCloud Drive to sync.'); render();
+}
+
+/* CSV statement import */
+function parseCSV(text) {
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+    else if (ch === '"') q = true; else if (ch === ',') { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+    else cell += ch;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter(r => r.some(c => c.trim()));
+}
+function parseDate(s) {
+  s = s.trim(); let m;
+  if ((m = s.match(/^(\d{4})-(\d{2})-(\d{2})/))) return `${m[1]}-${m[2]}-${m[3]}`;
+  if ((m = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/))) { const y = m[3].length === 2 ? '20' + m[3] : m[3]; return `${y}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`; }
+  const d = new Date(s); return isNaN(d) ? null : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+let csvPending = null;
+async function previewCSV(file) {
+  const rows = parseCSV(await file.text()), head = rows[0].map(h => h.toLowerCase().trim());
+  const find = (...ks) => head.findIndex(h => ks.some(k => h.includes(k)));
+  const iDate = find('date'), iDesc = find('description', 'memo', 'merchant', 'details', 'narrative', 'name'),
+    iAmt = find('amount', 'value'), iOut = find('paid out', 'debit', 'money out'), iIn = find('paid in', 'credit', 'money in');
+  if (iDate < 0 || iDesc < 0 || (iAmt < 0 && iOut < 0)) return $('#csvPreview').innerHTML = '<p class="err">Could not find date, description and amount columns.</p>';
+  const acct = $('#csvAcct').value;
+  let out = rows.slice(1).map(r => {
+    let amt = iAmt >= 0 ? num(r[iAmt]) : (num(r[iOut]) || 0) - (num(r[iIn]) || 0);
+    return {date: parseDate(r[iDate] || ''), description: cleanDescription(r[iDesc]), amount: amt};
+  }).filter(t => t.date && t.amount !== null);
+  // Barclays-style files show spend as negative; this app stores spend as positive.
+  const negShare = out.filter(t => t.amount < 0).length / (out.length || 1);
+  if (iAmt >= 0 && negShare > 0.5) out.forEach(t => t.amount = -t.amount);
+  // Categorise from what you have already categorised.
+  const known = new Map(); D().transactions.forEach(t => known.set(t.description.toLowerCase(), t));
+  const existing = new Set(D().transactions.map(t => `${t.date}|${t.amount}|${t.description}`));
+  const refused = [];
+  const period = $('#csvPeriod').value.trim();
+  out = out.filter(t => { const why = sensitiveReason(t.description); if (why) { refused.push(t); return false; } return !existing.has(`${t.date}|${t.amount}|${t.description}`); })
+    .map(t => { const k = known.get(t.description.toLowerCase()); const per = period || new Date(t.date).toLocaleDateString('en-GB', {month: 'short'});
+      return {id: newId(), updatedAt: nowIso(), account: acct, period: per, ...t, category: k?.category || 'Uncategorised', group: k?.group || 'Discretionary'}; });
+  csvPending = out;
+  $('#csvPreview').innerHTML = `<p class="small">${out.length} new lines ready, ${out.filter(t => t.category === 'Uncategorised').length} uncategorised${refused.length ? `, ${refused.length} refused as sensitive` : ''}. Duplicates skipped.</p>
+    <div class="scroll"><table>${out.slice(0, 8).map(t => `<tr><td class="small">${esc(t.date)}</td><td>${esc(t.description)}</td><td class="num">${money(t.amount)}</td><td class="small">${esc(t.category)}</td></tr>`).join('')}</table></div>
+    <button class="primary" data-act="csvCommit">Add ${out.length} lines</button>`;
+}
+
+/* ---------- events ---------- */
+document.addEventListener('click', async e => {
+  if (!session) return;
+  const t = e.target.closest('[data-tab],[data-sub],[data-act]'); if (!t) return;
+  if (t.dataset.tab) { view = t.dataset.tab; render(); scrollTo(0, 0); return; }
+  if (t.dataset.sub) { view = 'more'; subview.more = t.dataset.sub; render(); return; }
+  const a = t.dataset.act, id = t.dataset.id;
+  if (a === 'lock') lock('Locked.');
+  else if (a === 'goImport') { view = 'more'; subview.more = 'import'; render(); }
+  else if (a === 'paid') mutate(d => {
+    const pid = paidId(settings().month, id); const r = d.paid.find(x => x.id === pid);
+    if (r) { r.paid = t.checked; touch(r); } else d.paid.push({id: pid, month: settings().month, paymentId: id, paid: t.checked, updatedAt: nowIso()});
+  });
+  else if (a === 'delLog') mutate(() => removeRecord('log', id), 'Removed.');
+  else if (a === 'del') { if (confirm('Delete this row?')) mutate(() => removeRecord(t.dataset.coll, id), 'Deleted.'); }
+  else if (a === 'add') mutate(d => d[t.dataset.coll].push({id: newId(), updatedAt: nowIso(), name: '', item: ''}));
+  else if (a === 'export') exportBackup();
+  else if (a === 'bioOn') {
+    session.suspendLock = true;
+    try { const w = await enrollBio(); session.wraps = {...session.wraps, bio: w}; await persist(); toast(`${bioName()} unlock is on.`); }
+    catch (ex) { toast(ex.name === 'NotAllowedError' ? 'Cancelled.' : ex.message); }
+    finally { if (session) session.suspendLock = false; }
+    render();
+  }
+  else if (a === 'bioOff') { const {bio, ...rest} = session.wraps; session.wraps = rest; await persist(); toast(`${bioName()} unlock is off.`); render(); }
+  else if (a === 'newRk') {
+    if (!confirm('Make a new recovery key? The old one will stop working.')) return;
+    const rk = newRecoveryKey();
+    session.wraps = {...session.wraps, rec: await wrapRaw(normRK(rk), session.raw, RK_ITER)};
+    await persist();
+    showRecoveryKey(rk, () => { toast('New recovery key saved. Export a fresh backup.'); render(); });
+  }
+  else if (a === 'csvCommit') { const n = csvPending?.length || 0; mutate(d => { d.transactions.push(...csvPending); csvPending = null; }, `Added ${n} lines.`); }
+  else if (a === 'setStatus') mutate(() => { settings().status = t.dataset.v; touch(settings()); });
+  else if (a === 'rollover') {
+    const s = settings(), next = addMonths(s.month, 1);
+    if (!confirm(`Start ${monthLabel(next)}? Opening balances become Barclays ${money(s.barclaysBalance)} and Amex ${money(s.amexBalance)}.`)) return;
+    mutate(() => Object.assign(s, {month: next, status: 'Provisional', barclaysStart: s.barclaysBalance, amexStart: s.amexBalance, incomeReceived: null, updatedAt: nowIso()}), `Started ${monthLabel(next)}.`);
+  }
+  else if (a === 'wipe') {
+    if (prompt('This permanently deletes the encrypted data on this device. Export a backup first if you need one. Type ERASE to confirm.') !== 'ERASE') return;
+    await kvDel('vault'); lock('Device erased.');
+  }
+});
+document.addEventListener('change', e => {
+  if (!session) return;
+  const el = e.target;
+  if (el.dataset.edit) {
+    const v = el.dataset.t === 'num' ? num(el.value) : el.value.trim();
+    return mutate(d => { const r = d[el.dataset.edit].find(x => x.id === el.dataset.id); if (r) { r[el.dataset.f] = v; touch(r); if (el.dataset.f === 'category' && el.dataset.edit === 'transactions') { const c = catByName(v); if (c) r.group = c.group; } } });
+  }
+  if (el.id === 'fPeriod') { subview.tx = {...(subview.tx || {q: ''}), period: el.value}; render(); }
+  if (el.id === 'fileImport' && el.files[0]) importFile(el.files[0]);
+  if (el.id === 'csvFile' && el.files[0]) previewCSV(el.files[0]);
+});
+document.addEventListener('input', e => {
+  if (e.target.id === 'fQ') { subview.tx = {...(subview.tx || {period: ''}), q: e.target.value}; clearTimeout(vTx.t); vTx.t = setTimeout(() => { render(); const q = $('#fQ'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); }
+});
+document.addEventListener('submit', async e => {
+  if (!session) return;
+  const f = e.target; if (f.id === 'lockForm') return;
+  e.preventDefault();
+  const fd = Object.fromEntries(new FormData(f));
+  if (f.id === 'logForm') {
+    const amount = num(fd.amount); if (amount === null) return toast('Enter an amount.');
+    const item = fd.item.trim();
+    return mutate(d => d.log.push({id: newId(), updatedAt: nowIso(), date: fd.date, account: fd.account, item, amount, category: fd.category, group: catByName(fd.category)?.group || ''}), 'Logged.');
+  }
+  if (f.id === 'balForm' || f.id === 'setForm' || f.id === 'lockSet') {
+    return mutate(d => {
+      if (!d.settings.length) d.settings.push({id: 'settings'});
+      const s = d.settings[0];
+      for (const [k, v] of Object.entries(fd)) s[k] = k === 'balancesAsAt' ? v : num(v);
+      if (f.id === 'balForm') s.balancesAsAt = todayStr();
+      touch(s);
+    }, 'Saved.');
+  }
+  if (f.id === 'catForm') return mutate(d => d.categories.push({id: newId(), updatedAt: nowIso(), name: fd.name.trim(), group: fd.group, budget: num(fd.budget) || 0, status: 'Active'}), 'Category added.');
+  if (f.id === 'pwForm') {
+    if (fd.n1.length < 14) return toast('Use at least 14 characters.');
+    if (fd.n1 !== fd.n2) return toast('New passphrases do not match.');
+    const rec = await kvGet('vault');
+    try { await openRecord(rec, fd.cur); } catch { return toast('Current passphrase is wrong.'); }
+    session.wraps = {...session.wraps, pass: await wrapRaw(fd.n1, session.raw, KDF_ITER)};
+    await persist(); f.reset(); toast('Passphrase changed. Your recovery key still works. Export a fresh backup.');
+  }
+});
+
+/* ---------- start ---------- */
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!window.isSecureContext || !crypto.subtle) $('#root').innerHTML = '<div class="lock"><div class="panel"><h1>Cannot start securely</h1><p>This browser context has no secure crypto. Open the app over HTTPS.</p></div></div>';
+else renderLock();

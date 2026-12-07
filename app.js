@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid'];
@@ -347,19 +347,23 @@ function dueThisMonth() {
   return [...monthly, ...weekly];
 }
 const paidId = (m, pid) => `paid:${m}:${pid}`;
-function isPaid(pid) { const id = paidId(settings().month, pid); return D().paid.some(r => r.id === id && r.paid); }
+function paidRec(pid) { const id = paidId(settings().month, pid); return D().paid.find(r => r.id === id); }
+function isPaid(pid) { return !!paidRec(pid)?.paid; }
+// What actually went out for a ticked payment: the amount you keyed in, else the forecast.
+function paidAmount(p) { const r = paidRec(p.id); return r?.actual ?? p.amount; }
 function monthLog() { const m = settings().month; return D().log.filter(r => (r.date || '').startsWith(m)); }
 function monthSummary() {
   const s = settings(), due = dueThisMonth();
-  const paidList = due.filter(p => isPaid(p.id)), paid = paidList.reduce((a, p) => a + p.amount, 0);
+  const paidList = due.filter(p => isPaid(p.id)), paid = paidList.reduce((a, p) => a + paidAmount(p), 0);
+  const paidForecast = paidList.reduce((a, p) => a + p.amount, 0);
   const outstanding = due.filter(p => !isPaid(p.id)).reduce((a, p) => a + p.amount, 0);
   const log = monthLog();
   const logB = log.filter(r => r.account === 'Barclays').reduce((a, r) => a + r.amount, 0);
   const logA = log.filter(r => r.account === 'Amex').reduce((a, r) => a + r.amount, 0);
-  const amexPaid = paidList.filter(p => /amex/i.test(p.item)).reduce((a, p) => a + p.amount, 0);
+  const amexPaid = paidList.filter(p => /amex/i.test(p.item)).reduce((a, p) => a + paidAmount(p), 0);
   const expB = (s.barclaysStart || 0) + (s.incomeReceived || 0) - paid - logB;
   const expA = (s.amexStart || 0) + logA - amexPaid;
-  return {due, paid, outstanding, logB, logA, expB, expA,
+  return {due, paid, paidForecast, outstanding, logB, logA, expB, expA,
     unloggedB: Math.round((expB - (s.barclaysBalance || 0)) * 100) / 100,
     unloggedA: Math.round(((s.amexBalance || 0) - expA) * 100) / 100,
     available: (s.barclaysBalance || 0) - outstanding, amexAvail: (s.amexLimit || 0) - (s.amexBalance || 0)};
@@ -439,9 +443,14 @@ function vHome() {
     ${kpi('Unlogged spend (Barclays)', money(ms.unloggedB), Math.abs(ms.unloggedB) > 1 ? 'warn' : '')}${kpi('Unlogged spend (Amex)', money(ms.unloggedA), Math.abs(ms.unloggedA) > 1 ? 'warn' : '')}</div>
   ${ms.available < 0 ? `<p class="small warn">Available is negative because salary is not counted until it lands. Add it under This month when it arrives.</p>` : ''}
   <h2>Due this month</h2>
-  <div class="panel scroll"><table><tr><th>Day</th><th>Item</th><th class="num">Amount</th><th>Paid</th></tr>
-  ${ms.due.map(p => `<tr><td>${esc(p.day)}</td><td>${esc(p.item)}</td><td class="num">${money(p.amount)}</td><td><input type="checkbox" data-act="paid" data-id="${p.id}" ${isPaid(p.id) ? 'checked' : ''} aria-label="Paid"></td></tr>`).join('')}
-  <tr><th></th><th>Paid ${money(ms.paid)}</th><th class="num">${money(ms.paid + ms.outstanding)}</th><th></th></tr></table></div>
+  <div class="panel scroll"><table class="due"><tr><th>Day</th><th>Item</th><th class="num">Forecast</th><th>Paid</th><th class="num">Actual</th></tr>
+  ${ms.due.map(p => { const r = paidRec(p.id), paid = !!r?.paid, act = r?.actual, diff = paid && act != null ? act - p.amount : 0;
+    return `<tr><td>${esc(p.day)}</td><td>${esc(p.item)}${Math.abs(diff) > (settings().tolerance ?? 1) ? `<div class="small ${diff > 0 ? 'neg' : 'pos'}">${diff > 0 ? 'Over' : 'Under'} forecast by ${money(Math.abs(diff))}</div>` : ''}</td>
+    <td class="num">${money(p.amount)}</td>
+    <td><input type="checkbox" data-act="paid" data-id="${p.id}" ${paid ? 'checked' : ''} aria-label="Paid"></td>
+    <td class="num"><input class="n" data-actual="${p.id}" inputmode="decimal" placeholder="${paid ? '' : '£'}" value="${act != null ? Number(act).toFixed(2) : ''}" aria-label="Actual amount paid"></td></tr>`; }).join('')}
+  <tr><th></th><th>Total</th><th class="num">${money(ms.paidForecast + ms.outstanding)}</th><th></th><th class="num">${money(ms.paid)}</th></tr></table>
+  <p class="small muted">Paid ${money(ms.paid)} against ${money(ms.paidForecast)} forecast for those lines. Still to go out ${money(ms.outstanding)}. Ticking Paid fills in the forecast; overwrite it with what actually left the account.</p></div>
   <h2>Monthly picture (average of statement months)</h2>
   <div class="grid">${kpi('Net income', money(income))}${kpi('Spending', money(spend))}${kpi('Saved', money(saved))}
     ${kpi('Savings rate', income ? Math.round(saved / income * 1000) / 10 + '%' : '')}${kpi('Debt left (known)', money(debt))}${kpi('Emergency fund (months of fixed + essentials)', ef.toFixed(1), ef < (s.efMonths || 3) ? 'warn' : 'pos')}</div>`;
@@ -450,7 +459,7 @@ function vHome() {
 function vLog() {
   const s = settings(), ms = monthSummary(), log = monthLog().sort((a, b) => a.date.localeCompare(b.date));
   const cats = D().categories.filter(c => c.group !== 'Income').map(c => c.name);
-  const due = ms.due; const paidCat = {}; due.filter(p => isPaid(p.id)).forEach(p => paidCat[p.category] = (paidCat[p.category] || 0) + p.amount);
+  const due = ms.due; const paidCat = {}; due.filter(p => isPaid(p.id)).forEach(p => paidCat[p.category] = (paidCat[p.category] || 0) + paidAmount(p));
   const logCat = {}; log.forEach(l => logCat[l.category] = (logCat[l.category] || 0) + l.amount);
   return `<h1>This month</h1><p class="muted small">Log one-off spends over ${money(s.threshold)}. Scheduled payments are ticked on Home. Smaller spends are picked up from the statement.</p>
   <div class="panel"><form id="logForm" class="form" autocomplete="off">
@@ -792,6 +801,18 @@ async function previewPDF(file) {
   } finally { if (doc) doc.destroy(); }
 }
 
+/* Paid ticks: one record per payment per month. actual = what went out (null = use the forecast). */
+function setPaid(d, pid, paid, actual) {
+  const id = paidId(settings().month, pid), p = dueThisMonth().find(x => x.id === pid);
+  let r = d.paid.find(x => x.id === id);
+  if (!r) { r = {id, month: settings().month, paymentId: pid}; d.paid.push(r); }
+  r.paid = paid;
+  if (actual !== undefined) r.actual = actual;
+  if (paid && r.actual == null && p) r.actual = p.amount;   // ticking fills in the forecast as the starting actual
+  if (!paid) r.actual = null;
+  touch(r);
+}
+
 /* ---------- events ---------- */
 document.addEventListener('click', async e => {
   if (!session) return;
@@ -801,10 +822,7 @@ document.addEventListener('click', async e => {
   const a = t.dataset.act, id = t.dataset.id;
   if (a === 'lock') lock('Locked.');
   else if (a === 'goImport') { view = 'more'; subview.more = 'import'; render(); }
-  else if (a === 'paid') mutate(d => {
-    const pid = paidId(settings().month, id); const r = d.paid.find(x => x.id === pid);
-    if (r) { r.paid = t.checked; touch(r); } else d.paid.push({id: pid, month: settings().month, paymentId: id, paid: t.checked, updatedAt: nowIso()});
-  });
+  else if (a === 'paid') mutate(d => setPaid(d, id, t.checked, t.checked ? undefined : null));
   else if (a === 'delLog') mutate(() => removeRecord('log', id), 'Removed.');
   else if (a === 'del') { if (confirm('Delete this row?')) mutate(() => removeRecord(t.dataset.coll, id), 'Deleted.'); }
   else if (a === 'add') mutate(d => d[t.dataset.coll].push({id: newId(), updatedAt: nowIso(), name: '', item: ''}));
@@ -850,6 +868,10 @@ document.addEventListener('change', e => {
   if (el.dataset.edit) {
     const v = el.dataset.t === 'num' ? num(el.value) : el.value.trim();
     return mutate(d => { const r = d[el.dataset.edit].find(x => x.id === el.dataset.id); if (r) { r[el.dataset.f] = v; touch(r); if (el.dataset.f === 'category' && el.dataset.edit === 'transactions') { const c = catByName(v); if (c) r.group = c.group; } } });
+  }
+  if (el.dataset.actual) {
+    const v = num(el.value);
+    return mutate(d => setPaid(d, el.dataset.actual, v !== null ? true : isPaid(el.dataset.actual), v));
   }
   if (el.id === 'fPeriod') { subview.tx = {...(subview.tx || {q: ''}), period: el.value}; render(); }
   if (el.id === 'fileImport' && el.files[0]) importFile(el.files[0]);

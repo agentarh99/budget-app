@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid'];
@@ -574,12 +574,14 @@ function vImport() {
   return `<h1>Import</h1>
   <div class="panel"><h2>Starting data or encrypted backup</h2><p class="small">Pick the seed file (budget-seed.json) or an encrypted backup from your other device. Records are merged: the newer edit wins.</p>
     <input type="file" id="fileImport" accept=".json,application/json"></div>
+  <div class="panel"><h2>Statement PDF</h2><p class="small">Barclays current account or American Express statements. The PDF is read on this device: nothing is uploaded, and the file itself is not kept. Only date, merchant, amount and category are saved, and the totals are checked against the statement.</p>
+    <input type="file" id="pdfFile" accept="application/pdf,.pdf"><div id="pdfPreview"></div></div>
   <div class="panel"><h2>Statement CSV</h2><p class="small">For a bank or Amex CSV export. Only date, description, amount and category are kept. Account numbers, sort codes, card numbers and references are stripped before anything is saved, and a row that still looks sensitive is refused.</p>
     <div class="form"><label>Account<select id="csvAcct">${ACCOUNTS.map(a => `<option>${a}</option>`).join('')}</select></label>
     <label>Statement month label<input id="csvPeriod" placeholder="e.g. Dec"></label>
     <label>File<input type="file" id="csvFile" accept=".csv,text/csv"></label></div>
     <div id="csvPreview"></div></div>
-  <p class="muted small">PDF statements: share them with me in the project as now, and I'll return a stripped CSV for this screen. In-app PDF reading is not in this version.</p>`;
+`;
 }
 function vSync() {
   const s = settings();
@@ -690,33 +692,104 @@ function parseDate(s) {
   if ((m = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/))) { const y = m[3].length === 2 ? '20' + m[3] : m[3]; return `${y}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`; }
   const d = new Date(s); return isNaN(d) ? null : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
-let csvPending = null;
+let csvPending = null, stmtPending = null;
+
+/* Categorise an imported line: first from what you have already categorised (same description,
+   nearest amount wins), then from keyword rules, else Uncategorised. */
+// Generic keyword rules only. Anything specific to you is learned from your own categorised history,
+// which stays encrypted on the device, so this public code holds nothing personal.
+const RULES = [
+  [/PAYMENT RECEIVED|Bill Payment to American Express/i, 'Amex payment (spend shown line by line)', 'Excluded'],
+  [/Ref Expenses/i, 'Work expense refunds', 'Excluded'],
+  [/Ref Salary|\bSALARY\b/i, 'Salary', 'Income'],
+  [/Dividend/i, 'Investment income', 'Income'],
+  [/APPLE\.COM\/BILL|PRIMEVIDEO|DISNEY|NETFLIX|SPOTIFY|CHATGPT|OPENAI/i, 'Subscriptions', 'Fixed'],
+  [/\bTFL\b|\bRAIL\b|\bLNR\b|LONDON NORTH WESTERN|EUSTON|TRAINLINE|AVANTI/i, 'Work travel (reimbursable)', 'Excluded'],
+  [/CO-OP|TESCO|SAINSBURY|ASDA|WAITROSE|BOOKER|MARKS&SPENCER|ALDI|LIDL/i, 'Groceries', 'Variable essentials'],
+  [/AMAZON|AMZN|ARGOS|JOHN LEWIS/i, 'Shopping', 'Discretionary'],
+  [/UBER|HOTEL|AIRPORT|LOUNGE|STARBUCKS|COFFEE/i, 'Travel & leisure', 'Discretionary'],
+];
+function categorise(desc, amount, raw, date) {
+  const known = D().transactions.filter(t => t.category && t.category !== 'Uncategorised');
+  // Nearest earlier example: similar amount and similar day of the month (tells e.g. two direct debits to one payee apart).
+  const pick = list => list.reduce((a, t) => score(t) < score(a) ? t : a);
+  const day = d => +String(d || '').slice(8, 10) || 0;
+  const score = t => Math.abs(t.amount - amount) + 10 * Math.abs(day(t.date) - day(date));
+  const head = x => x.split(' | ')[0].toLowerCase();
+  let same = known.filter(t => t.description.toLowerCase() === desc.toLowerCase());
+  if (!same.length) same = known.filter(t => head(t.description) === head(desc) && Math.sign(t.amount) === Math.sign(amount));
+  if (same.length) { const b = pick(same); return [b.category, b.group]; }
+  for (const [re, c, g] of RULES) if (re.test(raw) || re.test(desc)) return [c, catByName(c)?.group || g];
+  return ['Uncategorised', 'Discretionary'];
+}
+// Shared by CSV and PDF import: strip bank details, refuse anything still sensitive, skip duplicates, categorise.
+function prepareLines(account, period, rows) {
+  const counts = new Map();
+  D().transactions.filter(t => t.account === account).forEach(t => { const k = `${t.date}|${t.amount}`; counts.set(k, (counts.get(k) || 0) + 1); });
+  const refused = [], out = []; let dupes = 0;
+  for (const r of rows) {
+    const description = cleanDescription(r.desc);
+    if (sensitiveReason(description)) { refused.push(r); continue; }
+    const k = `${r.date}|${r.amount}`;
+    if (counts.get(k)) { counts.set(k, counts.get(k) - 1); dupes++; continue; }
+    const [category, group] = categorise(description, r.amount, r.raw || r.desc, r.date);
+    out.push({id: newId(), updatedAt: nowIso(), date: r.date, account, period: period || MONTH_SHORT[+r.date.slice(5, 7) - 1], description, amount: r.amount, category, group});
+  }
+  return {out, refused, dupes};
+}
+const previewTable = out => `<div class="scroll"><table>${out.slice(0, 12).map(t => `<tr><td class="small">${esc(t.date.slice(8))}/${esc(t.date.slice(5, 7))}</td><td>${esc(t.description)}<div class="small ${t.category === 'Uncategorised' ? 'warn' : 'muted'}">${esc(t.category)}</div></td><td class="num">${money(t.amount)}</td></tr>`).join('')}</table></div>${out.length > 12 ? `<p class="muted small">and ${out.length - 12} more.</p>` : ''}`;
+
 async function previewCSV(file) {
   const rows = parseCSV(await file.text()), head = rows[0].map(h => h.toLowerCase().trim());
   const find = (...ks) => head.findIndex(h => ks.some(k => h.includes(k)));
   const iDate = find('date'), iDesc = find('description', 'memo', 'merchant', 'details', 'narrative', 'name'),
     iAmt = find('amount', 'value'), iOut = find('paid out', 'debit', 'money out'), iIn = find('paid in', 'credit', 'money in');
   if (iDate < 0 || iDesc < 0 || (iAmt < 0 && iOut < 0)) return $('#csvPreview').innerHTML = '<p class="err">Could not find date, description and amount columns.</p>';
-  const acct = $('#csvAcct').value;
-  let out = rows.slice(1).map(r => {
-    let amt = iAmt >= 0 ? num(r[iAmt]) : (num(r[iOut]) || 0) - (num(r[iIn]) || 0);
-    return {date: parseDate(r[iDate] || ''), description: cleanDescription(r[iDesc]), amount: amt};
-  }).filter(t => t.date && t.amount !== null);
+  let rows2 = rows.slice(1).map(r => ({date: parseDate(r[iDate] || ''), desc: r[iDesc] || '', amount: iAmt >= 0 ? num(r[iAmt]) : (num(r[iOut]) || 0) - (num(r[iIn]) || 0)}))
+    .filter(t => t.date && t.amount !== null);
   // Barclays-style files show spend as negative; this app stores spend as positive.
-  const negShare = out.filter(t => t.amount < 0).length / (out.length || 1);
-  if (iAmt >= 0 && negShare > 0.5) out.forEach(t => t.amount = -t.amount);
-  // Categorise from what you have already categorised.
-  const known = new Map(); D().transactions.forEach(t => known.set(t.description.toLowerCase(), t));
-  const existing = new Set(D().transactions.map(t => `${t.date}|${t.amount}|${t.description}`));
-  const refused = [];
-  const period = $('#csvPeriod').value.trim();
-  out = out.filter(t => { const why = sensitiveReason(t.description); if (why) { refused.push(t); return false; } return !existing.has(`${t.date}|${t.amount}|${t.description}`); })
-    .map(t => { const k = known.get(t.description.toLowerCase()); const per = period || new Date(t.date).toLocaleDateString('en-GB', {month: 'short'});
-      return {id: newId(), updatedAt: nowIso(), account: acct, period: per, ...t, category: k?.category || 'Uncategorised', group: k?.group || 'Discretionary'}; });
-  csvPending = out;
-  $('#csvPreview').innerHTML = `<p class="small">${out.length} new lines ready, ${out.filter(t => t.category === 'Uncategorised').length} uncategorised${refused.length ? `, ${refused.length} refused as sensitive` : ''}. Duplicates skipped.</p>
-    <div class="scroll"><table>${out.slice(0, 8).map(t => `<tr><td class="small">${esc(t.date)}</td><td>${esc(t.description)}</td><td class="num">${money(t.amount)}</td><td class="small">${esc(t.category)}</td></tr>`).join('')}</table></div>
-    <button class="primary" data-act="csvCommit">Add ${out.length} lines</button>`;
+  if (iAmt >= 0 && rows2.filter(t => t.amount < 0).length / (rows2.length || 1) > 0.5) rows2.forEach(t => t.amount = -t.amount);
+  const r = prepareLines($('#csvAcct').value, $('#csvPeriod').value.trim(), rows2);
+  csvPending = r.out;
+  $('#csvPreview').innerHTML = `<p class="small">${r.out.length} new lines ready, ${r.out.filter(t => t.category === 'Uncategorised').length} uncategorised, ${r.dupes} already held${r.refused.length ? `, ${r.refused.length} refused as sensitive` : ''}.</p>
+    ${previewTable(r.out)}<button class="primary" data-act="csvCommit">Add ${r.out.length} lines</button>`;
+}
+
+/* PDF statements: read on this device by the bundled pdf.js. Nothing is uploaded and the file is not stored. */
+let pdfjsLib = null;
+async function loadPdfJs() {
+  if (pdfjsLib) return pdfjsLib;
+  pdfjsLib = await import('./vendor/pdf.min.js');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('vendor/pdf.worker.min.js', location.href).href;
+  return pdfjsLib;
+}
+async function previewPDF(file) {
+  const box = $('#pdfPreview'); box.innerHTML = '<p class="small muted">Reading the statement on this device…</p>';
+  let doc;
+  try {
+    const lib = await loadPdfJs();
+    const data = new Uint8Array(await file.arrayBuffer());
+    doc = await lib.getDocument({data, isEvalSupported: false, disableFontFace: true, useSystemFonts: false, enableXfa: false, stopAtErrors: false}).promise;
+    const pages = [];
+    for (let i = 1; i <= doc.numPages; i++) pages.push((await (await doc.getPage(i)).getTextContent()).items);
+    // The PDF bytes were handed to the reader's worker (the buffer is now detached) and are dropped with it.
+    const st = parseStatement(pages);
+    const rows = st.tx.map(t => ({date: t.date, desc: tidyMerchant(t.raw, st.account), raw: t.raw, amount: t.amount}));
+    const r = prepareLines(st.account, st.period, rows);
+    const s = settings();
+    const newer = st.endBalance !== null && (!s.balancesAsAt || st.endDate >= s.balancesAsAt);
+    stmtPending = {...r, account: st.account, endBalance: st.endBalance, endDate: st.endDate, updateBal: newer};
+    const allOk = st.checks.length && st.checks.every(c => c.ok);
+    box.innerHTML = `<p><b>${esc(st.account === 'Amex' ? 'American Express' : 'Barclays current account')}</b>, statement to ${esc(st.endDate)} (filed under ${esc(st.period)}). ${st.tx.length} lines found.</p>
+      ${st.checks.map(c => `<p class="small ${c.ok ? 'pos' : 'neg'}">${c.ok ? '✓' : '✗'} ${esc(c.label)}</p>`).join('')}
+      ${!allOk ? '<p class="small neg">The totals do not reconcile, so some lines may have been missed. Check before adding, or send me the statement.</p>' : ''}
+      <p class="small">${r.out.length} new, ${r.out.filter(t => t.category === 'Uncategorised').length} uncategorised, ${r.dupes} already held${r.refused.length ? `, ${r.refused.length} refused as sensitive` : ''}. Account numbers, sort codes and references are removed.</p>
+      ${previewTable(r.out)}
+      ${st.endBalance !== null ? `<label class="small check"><input type="checkbox" id="stmtBal" ${newer ? 'checked' : ''}> Set the ${esc(st.account)} balance to ${money(st.endBalance)} (statement closing balance)</label>` : ''}
+      <button class="primary" data-act="stmtCommit" ${r.out.length ? '' : 'disabled'}>Add ${r.out.length} lines</button>`;
+  } catch (e) {
+    box.innerHTML = `<p class="err">${esc(e.name === 'PasswordException' ? 'This PDF is password-protected. Save an unprotected copy and try again.' : e.message)}</p>`;
+  } finally { if (doc) doc.destroy(); }
 }
 
 /* ---------- events ---------- */
@@ -751,6 +824,14 @@ document.addEventListener('click', async e => {
     await persist();
     showRecoveryKey(rk, () => { toast('New recovery key saved. Export a fresh backup.'); render(); });
   }
+  else if (a === 'stmtCommit') {
+    const p = stmtPending, n = p?.out.length || 0, upd = $('#stmtBal')?.checked;
+    mutate(d => {
+      d.transactions.push(...p.out);
+      if (upd && p.endBalance !== null) { const s = d.settings[0]; if (p.account === 'Amex') s.amexBalance = p.endBalance; else s.barclaysBalance = p.endBalance; s.balancesAsAt = p.endDate; touch(s); }
+      stmtPending = null;
+    }, `Added ${n} lines.${upd ? ' Balance updated.' : ''} Check any Uncategorised lines under Transactions.`);
+  }
   else if (a === 'csvCommit') { const n = csvPending?.length || 0; mutate(d => { d.transactions.push(...csvPending); csvPending = null; }, `Added ${n} lines.`); }
   else if (a === 'setStatus') mutate(() => { settings().status = t.dataset.v; touch(settings()); });
   else if (a === 'rollover') {
@@ -773,6 +854,7 @@ document.addEventListener('change', e => {
   if (el.id === 'fPeriod') { subview.tx = {...(subview.tx || {q: ''}), period: el.value}; render(); }
   if (el.id === 'fileImport' && el.files[0]) importFile(el.files[0]);
   if (el.id === 'csvFile' && el.files[0]) previewCSV(el.files[0]);
+  if (el.id === 'pdfFile' && el.files[0]) { previewPDF(el.files[0]); el.value = ''; }
 });
 document.addEventListener('input', e => {
   if (e.target.id === 'fQ') { subview.tx = {...(subview.tx || {period: ''}), q: e.target.value}; clearTimeout(vTx.t); vTx.t = setTimeout(() => { render(); const q = $('#fQ'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); }

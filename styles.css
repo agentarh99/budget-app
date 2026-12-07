@@ -73,3 +73,4 @@ details summary { cursor: pointer; color: var(--muted); }
 }
 td select { min-width: 110px; }
 .rk { font: 600 1rem ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0; background: var(--chip); padding: 12px 6px; border-radius: 8px; text-align: center; user-select: all; -webkit-user-select: all; white-space: nowrap; overflow-x: auto; }
+.check { display: flex; gap: 10px; align-items: center; margin: 10px 0; } .check input { flex: 0 0 auto; }

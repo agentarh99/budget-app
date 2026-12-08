@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid'];
@@ -218,7 +218,7 @@ async function throttled() {
   const until = (await kvGet('failAt') || 0) + await failDelay();
   return Date.now() < until ? `Too many attempts. Try again in ${Math.ceil((until - Date.now()) / 1000)} seconds.` : null;
 }
-function enterApp() { navigator.storage?.persist?.().catch(() => {}); lastActivity = Date.now(); document.body.classList.add('unlocked'); view = 'home'; render(); }
+function enterApp() { navigator.storage?.persist?.().catch(() => {}); lastActivity = Date.now(); document.body.classList.add('unlocked'); view = pendingAdd ? 'add' : 'home'; render(); }
 function setSession(o) {
   COLLECTIONS.forEach(c => o.state.data[c] = o.state.data[c] || []);
   // Default settings carry an old timestamp so imported or synced settings always win the merge.
@@ -366,7 +366,8 @@ function monthSummary() {
   return {due, paid, paidForecast, outstanding, logB, logA, expB, expA,
     unloggedB: Math.round((expB - (s.barclaysBalance || 0)) * 100) / 100,
     unloggedA: Math.round(((s.amexBalance || 0) - expA) * 100) / 100,
-    available: (s.barclaysBalance || 0) - outstanding, amexAvail: (s.amexLimit || 0) - (s.amexBalance || 0)};
+    available: (s.barclaysBalance || 0) - outstanding,
+    monthEnd: (s.barclaysBalance || 0) - outstanding + (salaryIn() ? salaryNotInBalance() : (s.income || 0)), amexAvail: (s.amexLimit || 0) - (s.amexBalance || 0)};
 }
 // Statement periods used for averages: the latest 3 per account, leaving out the current month until it is reconciled.
 function periodsBySource() {
@@ -410,20 +411,245 @@ function reconcile() {
   return {log, stmt, matched, unmatched, notLogged, hasStatement: stmt.length > 0};
 }
 
+/* ---------- payday and safe to spend (v1.5) ---------- */
+const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const fmtDay = s => new Date(s + 'T12:00').toLocaleDateString('en-GB', {weekday: 'short', day: 'numeric', month: 'short'});
+function mondayDates(m) { const [y, mo] = m.split('-').map(Number), out = []; for (let d = 1; d <= 31; d++) { const x = new Date(y, mo - 1, d); if (x.getMonth() !== mo - 1) break; if (x.getDay() === 1) out.push(ymd(x)); } return out; }
+// Payday day of the month: your setting, else the usual day your salary has landed on.
+function paydayDay() {
+  const s = settings(); if (s.paydayDay) return s.paydayDay;
+  const days = D().transactions.filter(t => t.category === 'Salary').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3).map(t => +t.date.slice(8, 10)).sort((a, b) => a - b);
+  return days.length ? days[Math.floor(days.length / 2)] : 28;
+}
+// England and Wales bank holidays (GOV.UK). Extend this list each year.
+const BANK_HOLIDAYS = new Set(['2026-01-01', '2026-04-03', '2026-04-06', '2026-05-04', '2026-05-25', '2026-08-31', '2026-12-25', '2026-12-28',
+  '2027-01-01', '2027-03-26', '2027-03-29', '2027-05-03', '2027-05-31', '2027-08-30', '2027-12-27', '2027-12-28',
+  '2028-01-03', '2028-04-14', '2028-04-17', '2028-05-01', '2028-05-29', '2028-08-28', '2028-12-25', '2028-12-26']);
+// Payday in month m. A one-off date set for that month wins; otherwise a weekend or bank holiday payday moves to the working day before.
+function paydayIn(m) {
+  const s = settings(); if (s.paydayOverride && s.paydayOverride.startsWith(m)) return s.paydayOverride;
+  const [y, mo] = m.split('-').map(Number), last = new Date(y, mo, 0).getDate();
+  const d = new Date(y, mo - 1, Math.min(paydayDay(), last));
+  while (d.getDay() === 0 || d.getDay() === 6 || BANK_HOLIDAYS.has(ymd(d))) d.setDate(d.getDate() - 1);
+  return ymd(d);
+}
+const salaryIn = () => { const v = settings().incomeReceived; return v !== null && v !== undefined && v > 0; };
+// Salary ticked but the balance was keyed in before payday: the balance does not include it yet.
+const salaryNotInBalance = () => salaryIn() && (settings().balancesAsAt || '') < paydayIn(settings().month) ? settings().incomeReceived : 0;
+const nextPayday = () => { const m = settings().month; return salaryIn() ? paydayIn(addMonths(m, 1)) : paydayIn(m); };
+// Bills still to leave the current account before a date. This month's ticks count as paid;
+// later months use the payment calendar. Weekly items are ticked once for the whole month.
+function billsBefore(end) {
+  const m = settings().month, today = todayStr(), out = [];
+  const live = (p, mm) => p.frequency !== 'Complete' && (!p.finalPayment || p.finalPayment >= mm) && catByName(p.category)?.status !== 'Complete';
+  for (let mm = m, n = 0; mm <= end.slice(0, 7) && n < 3; mm = addMonths(mm, 1), n++) {
+    const [y, mo] = mm.split('-').map(Number), last = new Date(y, mo, 0).getDate();
+    for (const p of D().payments) {
+      if (!live(p, mm) || (mm === m && isPaid(p.id))) continue;
+      const weekly = /weekly/i.test(p.frequency || '');
+      const dates = weekly ? mondayDates(mm) : p.day ? [ymd(new Date(y, mo - 1, Math.min(p.day, last)))] : [];
+      for (const d of dates) if (d < end) out.push({p, date: d, amount: p.amount, overdue: d < today && mm === m});
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date));
+}
+function safeToSpend() {
+  const s = settings(), today = todayStr(), payday = nextPayday();
+  const bills = billsBefore(payday), billTotal = bills.reduce((a, b) => a + b.amount, 0);
+  const buffer = s.safeBuffer || 0, bal = s.barclaysBalance || 0, pending = salaryNotInBalance();
+  const safe = Math.round((bal + pending - billTotal - buffer) * 100) / 100;
+  const days = Math.max(1, Math.round((new Date(payday + 'T12:00') - new Date(today + 'T12:00')) / 86400000));
+  const late = !salaryIn() && payday < today;
+  const stale = !s.balancesAsAt || daysBetween(s.balancesAsAt, today) > 2;
+  return {payday, bills, billTotal, buffer, bal, pending, safe, days, perDay: safe / days, late, stale, overdue: bills.filter(b => b.overdue)};
+}
+function vSafe() {
+  const s = settings(), x = safeToSpend();
+  return `<div class="hero panel">
+    <div class="label">Safe to spend until payday</div>
+    <div class="big ${x.safe < 0 ? 'neg' : ''}">${money(x.safe)}</div>
+    <div class="small">${x.safe > 0 ? `About <b>${money(Math.floor(x.perDay * 100) / 100)} a day</b> for ${x.days} day${x.days === 1 ? '' : 's'}. ` : ''}Payday ${esc(fmtDay(x.payday))}.</div>
+    ${x.late ? `<p class="small warn">Salary was due ${esc(fmtDay(x.payday))}. Tick it in the list below when it lands.</p>` : ''}
+    ${x.overdue.length ? `<p class="small warn">${x.overdue.length} bill${x.overdue.length === 1 ? '' : 's'} due before today ${x.overdue.length === 1 ? 'is' : 'are'} not ticked, so ${x.overdue.length === 1 ? 'it is' : 'they are'} still taken off. Tick ${x.overdue.length === 1 ? 'it' : 'them'} below if ${x.overdue.length === 1 ? 'it has' : 'they have'} gone out.</p>` : ''}
+    <details><summary>How this is worked out</summary><table class="small">
+      <tr><td>Barclays balance${s.balancesAsAt ? ` (as at ${esc(fmtDay(s.balancesAsAt))})` : ''}</td><td class="num">${money(x.bal)}</td></tr>
+      ${x.pending ? `<tr><td>Salary ticked after that balance</td><td class="num">+${money(x.pending)}</td></tr>` : ''}
+      <tr><td>Bills still to go out before payday (${x.bills.length})</td><td class="num">−${money(x.billTotal)}</td></tr>
+      ${x.buffer ? `<tr><td>Buffer you keep back</td><td class="num">−${money(x.buffer)}</td></tr>` : ''}
+      ${x.bills.map(b => `<tr class="muted"><td>${esc(fmtDay(b.date))} ${esc(b.p.item)}</td><td class="num">${money(b.amount)}</td></tr>`).join('')}
+    </table><p class="muted small">Amex spending is not taken off until its payment is due from Barclays. Set your payday and a buffer in More, Settings.</p></details>
+    <form id="balForm" class="row hero-bal" autocomplete="off">
+      <label class="small ${x.stale ? 'warn' : 'muted'}">${x.stale ? 'Balance is out of date. ' : ''}Barclays today<input name="barclaysBalance" inputmode="decimal" value="${s.barclaysBalance ?? ''}"></label><button>Update</button></form>
+  </div>`;
+}
+function salaryRow() {
+  const s = settings(), got = salaryIn(), pd = paydayIn(s.month);
+  return `<tr class="salary"><td>${esc(+pd.slice(8))}</td><td>Salary<div class="small muted">${got ? 'Received' : 'Expected'}</div></td><td class="num pos">+${money(s.income)}</td>
+    <td><input type="checkbox" data-act="salary" ${got ? 'checked' : ''} aria-label="Salary received"></td>
+    <td class="num"><input class="n" data-salary="1" inputmode="decimal" placeholder="${got ? '' : '£'}" value="${got ? Number(s.incomeReceived).toFixed(2) : ''}" aria-label="Salary received amount"></td></tr>`;
+}
+
+/* ---------- quick add (v1.5) ---------- */
+let pendingAdd = null;
+function readAddLink() {
+  const h = location.hash || '';
+  if (!h.startsWith('#add')) return false;
+  const q = new URLSearchParams(h.slice(h.indexOf('?') + 1 || h.length));
+  const card = (q.get('card') || q.get('account') || '').toLowerCase();
+  const merchant = cleanDescription(String(q.get('merchant') || q.get('item') || '').slice(0, 80)).trim();
+  pendingAdd = {amount: num(q.get('amount')), item: sensitiveReason(merchant) ? '' : merchant, account: /amex|american/.test(card) ? 'Amex' : card ? 'Barclays' : null};
+  history.replaceState(null, '', location.pathname + location.search);
+  return true;
+}
+addEventListener('hashchange', () => { if (readAddLink() && session) { view = 'add'; render(); } });
+function recentMerchants() {
+  const seen = new Set(), out = [];
+  for (const l of [...D().log].sort((a, b) => (b.date + b.updatedAt).localeCompare(a.date + a.updatedAt))) {
+    const k = (l.item || '').toLowerCase(); if (!k || seen.has(k)) continue; seen.add(k); out.push(l); if (out.length >= 8) break;
+  }
+  return out;
+}
+function topCategories() {
+  const since = addMonths(todayStr().slice(0, 7), -3), score = {};
+  D().log.filter(l => l.date >= since).forEach(l => score[l.category] = (score[l.category] || 0) + 3);
+  D().transactions.filter(t => t.date >= since && t.amount > 0 && ['Variable essentials', 'Discretionary'].includes(t.group)).forEach(t => score[t.category] = (score[t.category] || 0) + 1);
+  const names = D().categories.filter(c => !['Income', 'Excluded'].includes(c.group) && c.status !== 'Complete').map(c => c.name);
+  return names.filter(n => score[n]).sort((a, b) => score[b] - score[a]).slice(0, 8);
+}
+function guessFor(item, amount) {
+  const k = (item || '').trim().toLowerCase(); if (!k) return null;
+  const hit = [...D().log].sort((a, b) => b.date.localeCompare(a.date)).find(l => (l.item || '').toLowerCase() === k);
+  if (hit) return {category: hit.category, account: hit.account};
+  const [c] = categorise(item, amount || 0, item, todayStr());
+  return c && c !== 'Uncategorised' && catByName(c) ? {category: c} : null;
+}
+function vAdd() {
+  const p = pendingAdd || {}, s = settings();
+  const last = [...D().log].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''))[0];
+  const g = p.item ? guessFor(p.item, p.amount) : null;
+  const account = p.account || g?.account || last?.account || 'Barclays';
+  const top = topCategories(), cat = g?.category || '';
+  const all = D().categories.filter(c => !['Income', 'Excluded'].includes(c.group)).map(c => c.name);
+  const inTop = top.includes(cat);
+  const today = monthLog().filter(l => l.date === todayStr());
+  return `<h1>Add a spend</h1>
+  <form id="quickForm" class="quick panel" autocomplete="off">
+    <input name="amount" class="amount" inputmode="decimal" placeholder="£0.00" aria-label="Amount" value="${p.amount ?? ''}" required>
+    <input name="item" list="merchants" placeholder="Where, e.g. Tesco" maxlength="80" aria-label="Where" autocorrect="off" value="${esc(p.item || '')}" required>
+    <datalist id="merchants">${recentMerchants().map(l => `<option value="${esc(l.item)}">`).join('')}</datalist>
+    ${recentMerchants().length ? `<div class="chips">${recentMerchants().slice(0, 6).map(l => `<button type="button" class="chip-btn" data-act="qMerchant" data-item="${esc(l.item)}" data-cat="${esc(l.category)}" data-acct="${esc(l.account)}">${esc(l.item)}</button>`).join('')}</div>` : ''}
+    <div class="label small muted">Category</div>
+    <div class="chips" id="qCats">${top.map(c => `<label class="opt"><input type="radio" name="category" value="${esc(c)}" ${c === cat ? 'checked' : ''}><span title="${esc(c)}">${esc(c.replace(/\s*\(.*\)\s*$/, ''))}</span></label>`).join('')}
+      <label class="opt other"><input type="radio" name="category" value="__other" ${cat && !inTop ? 'checked' : ''}><span>Other</span>
+      <select name="categoryOther" aria-label="Other category"><option value="">Choose</option>${all.map(c => `<option ${c === cat && !inTop ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+    <div class="label small muted">Paid with</div>
+    <div class="chips">${ACCOUNTS.map(a => `<label class="opt"><input type="radio" name="account" value="${a}" ${a === account ? 'checked' : ''}><span>${a}</span></label>`).join('')}</div>
+    <details><summary class="small">Date: today</summary><input type="date" name="date" value="${todayStr()}"></details>
+    <button class="primary wide">Add</button>
+  </form>
+  <div class="row"><button data-act="qPaste">Paste amount and place</button><span class="muted small">Under ${money(s.threshold)}? Optional: the statement picks it up.</span></div>
+  ${today.length ? `<h2>Added today</h2><div class="panel"><table>${today.map(l => `<tr><td>${esc(l.item)}<div class="small muted">${esc(l.category)}, ${esc(l.account)}</div></td><td class="num">${money(l.amount)}</td><td><button class="link" data-act="delLog" data-id="${l.id}" aria-label="Undo">Undo</button></td></tr>`).join('')}</table></div>` : ''}`;
+}
+function applyGuess(form, g) {
+  if (!g) return;
+  if (g.account) { const r = form.querySelector(`input[name=account][value="${g.account}"]`); if (r) r.checked = true; }
+  if (g.category) {
+    const r = [...form.querySelectorAll('input[name=category]')].find(x => x.value === g.category);
+    if (r) r.checked = true; else { form.querySelector('input[value="__other"]').checked = true; form.categoryOther.value = g.category; }
+  }
+}
+function parseClip(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  const m = t.match(/£?\s?(\d{1,6}(?:,\d{3})*\.\d{2})\b/) || t.match(/£\s?(\d{1,6})\b/);
+  if (!m) return null;
+  const item = cleanDescription(t.replace(m[0], ' ').replace(/\b(GBP|paid|at|to|with|card)\b/gi, ' ').replace(/[|:;-]+/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 80);
+  return {amount: num(m[1]), item: sensitiveReason(item) ? '' : item};
+}
+
+/* ---------- close the month (v1.5) ---------- */
+// Payments on the statement that look like a scheduled bill not yet ticked: same category, or same amount, within a few days.
+function billMatches() {
+  const s = settings(), m = s.month, tol = s.tolerance ?? 1, used = new Set(), out = [];
+  const stmt = D().transactions.filter(t => t.account === 'Barclays' && t.amount > 0 && (t.date || '').startsWith(m));
+  for (const p of dueThisMonth().filter(p => !isPaid(p.id))) {
+    if (/weekly/i.test(p.frequency || '')) {
+      const hits = stmt.filter(t => !used.has(t.id) && t.category === p.category);
+      if (hits.length) { hits.forEach(t => used.add(t.id)); out.push({p, amount: Math.round(hits.reduce((a, t) => a + t.amount, 0) * 100) / 100, date: hits[hits.length - 1].date, n: hits.length}); }
+      continue;
+    }
+    const near = t => Math.abs(+t.date.slice(8, 10) - p.day) <= 4;
+    const amex = t => /amex/i.test(p.item) && /^Amex payment/.test(t.category || '');
+    const hit = stmt.find(t => !used.has(t.id) && near(t) && (p.category ? t.category === p.category : amex(t))) || stmt.find(t => !used.has(t.id) && near(t) && Math.abs(t.amount - p.amount) <= tol);
+    if (hit) { used.add(hit.id); out.push({p, amount: hit.amount, date: hit.date, n: 1}); }
+  }
+  return out;
+}
+function vClose() {
+  const s = settings(), m = s.month, r = reconcile(), label = monthLabel(m), next = monthLabel(addMonths(m, 1));
+  const tx = D().transactions.filter(t => (t.date || '').startsWith(m));
+  const counts = ACCOUNTS.map(a => [a, tx.filter(t => t.account === a).length]);
+  const unpaid = dueThisMonth().filter(p => !isPaid(p.id)), found = billMatches(), foundIds = new Set(found.map(f => f.p.id));
+  const uncats = tx.filter(t => t.category === 'Uncategorised');
+  const unmatched = r.hasStatement ? r.unmatched : [];
+  const cats = D().categories.map(c => c.name);
+  const step = (n, title, done, body, optional) => `<div class="panel step ${done ? 'done' : ''}"><h2><span class="chip ${done ? 'ok' : optional ? '' : 'warn'}">${done ? 'Done' : optional ? 'Check' : 'To do'}</span> ${n}. ${esc(title)}</h2>${body}</div>`;
+  const justClosed = subview.closed ? `<div class="panel hero"><b>${esc(subview.closed)} is closed.</b><p class="small">Export a backup now so your other device and iCloud Drive have the closed month.</p><button class="primary" data-act="export">Export encrypted backup</button></div>` : '';
+  return `${justClosed}<h1>Close ${esc(label)}</h1>
+  <p class="muted small">Work down the list once the statements for ${esc(label)} are in. Nothing here is final until the last step, and you can come back at any time.</p>
+  ${step(1, 'Import the statements', counts.every(([, n]) => n > 0),
+    `<p class="small">${counts.map(([a, n]) => `${a}: ${n ? `${n} lines dated in ${esc(label)}` : '<b class="warn">none yet</b>'}`).join('. ')}.</p><button data-sub="import">Import a statement PDF</button>`)}
+  ${step(2, 'Tick the bills that went out', !unpaid.length,
+    `${found.length ? `<p class="small">${found.length} of ${unpaid.length} unticked bills are on the statement.</p>
+      <table class="small">${found.map(f => `<tr><td>${esc(f.p.item)}</td><td class="muted">${esc(fmtDay(f.date))}${f.n > 1 ? ` (${f.n} payments)` : ''}</td><td class="num">${money(f.amount)}${Math.abs(f.amount - f.p.amount) > (s.tolerance ?? 1) ? `<div class="muted">forecast ${money(f.p.amount)}</div>` : ''}</td></tr>`).join('')}</table>
+      <button class="primary" data-act="tickFound">Tick these ${found.length} with the statement amounts</button>` : ''}
+     ${unpaid.filter(p => !foundIds.has(p.id)).length ? `<p class="small">${found.length ? 'Not found on the statement' : 'Not ticked yet'}. Tick any that did go out, or leave them if they moved to next month.</p>
+      <table class="small">${unpaid.filter(p => !foundIds.has(p.id)).map(p => `<tr><td>${esc(p.day)}</td><td>${esc(p.item)}</td><td class="num">${money(p.amount)}</td><td><input type="checkbox" data-act="paid" data-id="${p.id}" aria-label="Paid"></td></tr>`).join('')}</table>` : ''}
+     ${!unpaid.length ? '<p class="small muted">All bills ticked.</p>' : ''}`)}
+  ${step(3, 'Give every line a category', !uncats.length,
+    uncats.length ? `<p class="small">${uncats.length} line${uncats.length === 1 ? '' : 's'} still Uncategorised.</p><table class="small">${uncats.slice(0, 40).map(t => `<tr><td>${esc(t.date.slice(8))}/${esc(t.date.slice(5, 7))}</td><td>${esc(t.description)}</td><td class="num">${money(t.amount)}</td>
+      <td><select data-edit="transactions" data-id="${t.id}" data-f="category">${['Uncategorised', ...cats].map(c => `<option ${c === t.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></td></tr>`).join('')}</table>` : '<p class="small muted">Nothing left to categorise.</p>')}
+  ${step(4, 'Check your log against the statement', r.hasStatement && !unmatched.length,
+    !r.hasStatement ? '<p class="small muted">Waiting for a statement.</p>'
+      : `<p class="small">${r.log.length ? `${r.matched.length} of ${r.log.length} logged spends found on the statement.` : 'Nothing was logged this month.'}${r.notLogged.length ? ` ${r.notLogged.length} spends over ${money(s.threshold)} were not logged: nothing to do, the statement already has them.` : ''}</p>
+      ${unmatched.length ? `<p class="small">Logged but not on the statement. Delete it if it was a mistake or a duplicate; keep it if it will show on next month's statement.</p><table class="small">${unmatched.map(l => `<tr><td>${esc(l.date)}</td><td>${esc(l.account)}</td><td>${esc(l.item)}</td><td class="num">${money(l.amount)}</td><td><button class="link" data-act="delLog" data-id="${l.id}">Delete</button></td></tr>`).join('')}</table>` : ''}`, true)}
+  ${step(5, 'Confirm closing balances', (s.balancesAsAt || '') >= m + '-25',
+    `<p class="small">These become the opening balances for ${esc(next)}. Importing a statement can fill them in for you.</p>
+    <form id="closeBal" class="form" autocomplete="off"><label>Barclays<input name="barclaysBalance" inputmode="decimal" value="${s.barclaysBalance ?? ''}"></label>
+    <label>Amex<input name="amexBalance" inputmode="decimal" value="${s.amexBalance ?? ''}"></label>
+    <label>As at<input type="date" name="balancesAsAt" value="${esc(s.balancesAsAt || '')}"></label><button>Save</button></form>`)}
+  <div class="panel"><h2>6. Close ${esc(label)} and start ${esc(next)}</h2>
+    <p class="small">Marks ${esc(label)} reconciled, carries the balances forward, and starts ${esc(next)} with no bills ticked. Everything from ${esc(label)} is kept.</p>
+    <button class="primary" data-act="closeMonth">Close ${esc(label)}</button></div>`;
+}
+function closeTodo() {
+  const s = settings(), m = s.month, tx = D().transactions.filter(t => (t.date || '').startsWith(m)), out = [];
+  ACCOUNTS.forEach(a => { if (!tx.some(t => t.account === a)) out.push(`no ${a} statement lines`); });
+  const u = dueThisMonth().filter(p => !isPaid(p.id)).length; if (u) out.push(`${u} bill${u === 1 ? '' : 's'} not ticked`);
+  const c = tx.filter(t => t.category === 'Uncategorised').length; if (c) out.push(`${c} uncategorised line${c === 1 ? '' : 's'}`);
+  return out;
+}
+
 /* ---------- rendering ---------- */
 const TABS = [['home', 'Home'], ['log', 'This month'], ['budget', 'Budget'], ['tx', 'Transactions'], ['debts', 'Debts'], ['more', 'More']];
 function render() {
   if (!session) return;
   const s = settings();
   const statusChip = s.month ? `<span class="chip ${s.status === 'Reconciled' ? 'ok' : 'warn'} status">${esc(monthLabel(s.month))}: ${esc(s.status || 'Provisional')}</span>` : '';
-  const body = {home: vHome, log: vLog, budget: vBudget, tx: vTx, debts: vDebts, more: vMore}[view]();
+  const body = {home: vHome, add: vAdd, log: vLog, budget: vBudget, tx: vTx, debts: vDebts, more: vMore}[view]();
   $('#root').innerHTML = `<nav class="tabs">${TABS.map(([k, l]) => `<button data-tab="${k}" class="${view === k ? 'on' : ''}">${l}</button>`).join('')}</nav>
-    <div class="wrap"><header class="top"><div>${statusChip}</div><button class="link" data-act="lock" title="Lock now">Lock</button></header>${body}</div>`;
+    <div class="wrap"><header class="top"><div>${statusChip}</div><button class="link" data-act="lock" title="Lock now">Lock</button></header>${body}</div>
+    ${view !== 'add' && D().categories.length ? '<button class="fab" data-tab="add" aria-label="Add a spend">+</button>' : ''}`;
+  if (view === 'add') { const f = $('#quickForm'); if (f && !pendingAdd?.amount) f.amount.focus(); pendingAdd = null; }
   document.querySelectorAll('.bar > i[data-w]').forEach(i => i.style.width = Math.min(100, Math.max(0, +i.dataset.w)) + '%');
 }
 
 function kpi(label, value, cls = '') { return `<div class="kpi"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div></div>`; }
 
+function dueRow(p) { const r = paidRec(p.id), paid = !!r?.paid, act = r?.actual, diff = paid && act != null ? act - p.amount : 0;
+    return `<tr><td>${esc(p.day)}</td><td>${esc(p.item)}${Math.abs(diff) > (settings().tolerance ?? 1) ? `<div class="small ${diff > 0 ? 'neg' : 'pos'}">${diff > 0 ? 'Over' : 'Under'} forecast by ${money(Math.abs(diff))}</div>` : ''}</td>
+    <td class="num">${money(p.amount)}</td>
+    <td><input type="checkbox" data-act="paid" data-id="${p.id}" ${paid ? 'checked' : ''} aria-label="Paid"></td>
+    <td class="num"><input class="n" data-actual="${p.id}" inputmode="decimal" placeholder="${paid ? '' : '£'}" value="${act != null ? Number(act).toFixed(2) : ''}" aria-label="Actual amount paid"></td></tr>`; }
 function vHome() {
   const s = settings();
   if (!D().categories.length) return `<h1>Welcome</h1><div class="panel"><p>Your vault is empty. Import your starting data (the seed file I prepared from your workbook) or an encrypted backup from your other device.</p>
@@ -436,19 +662,17 @@ function vHome() {
   const debt = D().debts.reduce((a, d) => a + (d.balance || 0), 0);
   const essentials = rows.filter(r => ['Fixed', 'Variable essentials'].includes(r.c.group)).reduce((a, r) => a + r.avg, 0);
   const ef = essentials ? (s.rainyDay || 0) / essentials : 0;
+  const ended = todayStr().slice(0, 7) > s.month;
   return `<h1>${esc(monthLabel(s.month))}</h1>
+  ${ended ? `<div class="panel banner"><b>${esc(monthLabel(s.month))} has ended.</b> Close it when the statements are in. <button data-sub="close">Close the month</button></div>` : ''}
+  ${vSafe()}
   <p class="muted small">Balances as at ${esc(s.balancesAsAt || 'not set')}. Update them in More, Settings.</p>
   <div class="grid">${kpi('Barclays balance', money(s.barclaysBalance))}${kpi('Still to go out', money(ms.outstanding))}
-    ${kpi('Available after bills', money(ms.available), ms.available < 0 ? 'neg' : 'pos')}${kpi('Amex balance', money(s.amexBalance))}
+    ${kpi('Month end, after bills and salary', money(ms.monthEnd), ms.monthEnd < 0 ? 'neg' : 'pos')}${kpi('Amex balance', money(s.amexBalance))}
     ${kpi('Unlogged spend (Barclays)', money(ms.unloggedB), Math.abs(ms.unloggedB) > 1 ? 'warn' : '')}${kpi('Unlogged spend (Amex)', money(ms.unloggedA), Math.abs(ms.unloggedA) > 1 ? 'warn' : '')}</div>
-  ${ms.available < 0 ? `<p class="small warn">Available is negative because salary is not counted until it lands. Add it under This month when it arrives.</p>` : ''}
   <h2>Due this month</h2>
   <div class="panel scroll"><table class="due"><tr><th>Day</th><th>Item</th><th class="num">Forecast</th><th>Paid</th><th class="num">Actual</th></tr>
-  ${ms.due.map(p => { const r = paidRec(p.id), paid = !!r?.paid, act = r?.actual, diff = paid && act != null ? act - p.amount : 0;
-    return `<tr><td>${esc(p.day)}</td><td>${esc(p.item)}${Math.abs(diff) > (settings().tolerance ?? 1) ? `<div class="small ${diff > 0 ? 'neg' : 'pos'}">${diff > 0 ? 'Over' : 'Under'} forecast by ${money(Math.abs(diff))}</div>` : ''}</td>
-    <td class="num">${money(p.amount)}</td>
-    <td><input type="checkbox" data-act="paid" data-id="${p.id}" ${paid ? 'checked' : ''} aria-label="Paid"></td>
-    <td class="num"><input class="n" data-actual="${p.id}" inputmode="decimal" placeholder="${paid ? '' : '£'}" value="${act != null ? Number(act).toFixed(2) : ''}" aria-label="Actual amount paid"></td></tr>`; }).join('')}
+  ${(() => { const pd = +paydayIn(s.month).slice(8); let done = false; const rows = ms.due.map(p => { const row = dueRow(p); if (!done && typeof p.day === 'number' && p.day > pd) { done = true; return salaryRow() + row; } return row; }); return rows.join('') + (done ? '' : salaryRow()); })()}
   <tr><th></th><th>Total</th><th class="num">${money(ms.paidForecast + ms.outstanding)}</th><th></th><th class="num">${money(ms.paid)}</th></tr></table>
   <p class="small muted">Paid ${money(ms.paid)} against ${money(ms.paidForecast)} forecast for those lines. Still to go out ${money(ms.outstanding)}. Ticking Paid fills in the forecast; overwrite it with what actually left the account.</p></div>
   <h2>Monthly picture (average of statement months)</h2>
@@ -553,10 +777,10 @@ function simpleTable(coll, cols, addLabel) {
 }
 
 function vMore() {
-  const sv = subview.more || 'reconcile';
-  const tabs = [['reconcile', 'Reconcile'], ['payments', 'Payment calendar'], ['subs', 'Subscriptions'], ['sinking', 'Sinking funds'], ['history', 'History'], ['import', 'Import'], ['sync', 'Backup and sync'], ['settings', 'Settings'], ['security', 'Security']];
+  const sv = subview.more === 'reconcile' ? 'close' : (subview.more || 'close');
+  const tabs = [['close', 'Close the month'], ['payments', 'Payment calendar'], ['subs', 'Subscriptions'], ['sinking', 'Sinking funds'], ['history', 'History'], ['import', 'Import'], ['sync', 'Backup and sync'], ['settings', 'Settings'], ['security', 'Security']];
   const head = `<div class="sub">${tabs.map(([k, l]) => `<button data-sub="${k}" class="${sv === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
-  return head + ({reconcile: vReconcile, payments: vPayments, subs: vSubs, sinking: vSinking, history: vHistory, import: vImport, sync: vSync, settings: vSettings, security: vSecurity}[sv])();
+  return head + ({close: vClose, payments: vPayments, subs: vSubs, sinking: vSinking, history: vHistory, import: vImport, sync: vSync, settings: vSettings, security: vSecurity}[sv])();
 }
 function vReconcile() {
   const s = settings(), r = reconcile();
@@ -607,6 +831,9 @@ function vSettings() {
     ${f('Net monthly income', 'income')}${f('Barclays balance', 'barclaysBalance')}${f('Amex balance', 'amexBalance')}${f('Amex credit limit', 'amexLimit')}
     <label>Balances as at<input type="date" name="balancesAsAt" value="${esc(s.balancesAsAt || '')}"></label>
     ${f('Barclays at start of month', 'barclaysStart')}${f('Amex at start of month', 'amexStart')}${f('Rainy Day Saver balance', 'rainyDay')}
+    <label>Payday (day of month)<input name="paydayDay" inputmode="numeric" value="${esc(s.paydayDay ?? '')}" placeholder="${paydayDay()} (from your salary history)"></label>
+    <label>Payday this month, if different<input type="date" name="paydayOverride" value="${esc(s.paydayOverride || '')}"></label>
+    ${f('Keep back as a buffer (£)', 'safeBuffer')}
     ${f('Log one-offs over (£)', 'threshold')}${f('Payment check tolerance (£)', 'tolerance')}${f('Match window (days)', 'matchWindow')}${f('Emergency fund target (months)', 'efMonths')}
     <button class="primary">Save</button></form></div>`;
 }
@@ -817,11 +1044,26 @@ function setPaid(d, pid, paid, actual) {
 document.addEventListener('click', async e => {
   if (!session) return;
   const t = e.target.closest('[data-tab],[data-sub],[data-act]'); if (!t) return;
-  if (t.dataset.tab) { view = t.dataset.tab; render(); scrollTo(0, 0); return; }
+  if (t.dataset.tab) { view = t.dataset.tab; subview.closed = null; render(); scrollTo(0, 0); return; }
   if (t.dataset.sub) { view = 'more'; subview.more = t.dataset.sub; render(); return; }
   const a = t.dataset.act, id = t.dataset.id;
   if (a === 'lock') lock('Locked.');
   else if (a === 'goImport') { view = 'more'; subview.more = 'import'; render(); }
+  else if (a === 'salary') mutate(() => { const s = settings(); s.incomeReceived = t.checked ? (s.income || 0) : null; touch(s); }, t.checked ? 'Salary ticked. Update your Barclays balance when it shows.' : null);
+  else if (a === 'qMerchant') { const f = $('#quickForm'); f.item.value = t.dataset.item; applyGuess(f, {category: t.dataset.cat, account: t.dataset.acct}); if (!f.amount.value) f.amount.focus(); }
+  else if (a === 'qPaste') {
+    let txt = ''; try { txt = await navigator.clipboard.readText(); } catch { return toast('Could not read the clipboard.'); }
+    const c = parseClip(txt); if (!c) return toast('No amount found in what you copied.');
+    const f = $('#quickForm'); if (c.amount !== null) f.amount.value = c.amount.toFixed(2); if (c.item) { f.item.value = c.item; applyGuess(f, guessFor(c.item, c.amount)); }
+  }
+  else if (a === 'tickFound') { const found = billMatches(); mutate(d => found.forEach(f => setPaid(d, f.p.id, true, f.amount)), `Ticked ${found.length} bills.`); }
+  else if (a === 'closeMonth') {
+    const s = settings(), cur = s.month, next = addMonths(cur, 1), todo = closeTodo();
+    if (!confirm(`${todo.length ? `Still open: ${todo.join(', ')}.\n\n` : ''}Close ${monthLabel(cur)} and start ${monthLabel(next)}? Opening balances become Barclays ${money(s.barclaysBalance)} and Amex ${money(s.amexBalance)}.`)) return;
+    await mutate(() => Object.assign(s, {month: next, status: 'Provisional', barclaysStart: s.barclaysBalance, amexStart: s.amexBalance, incomeReceived: null,
+      closed: [...(s.closed || []), {month: cur, at: nowIso()}], updatedAt: nowIso()}), `Closed ${monthLabel(cur)}. Started ${monthLabel(next)}.`);
+    subview.closed = monthLabel(cur); render(); scrollTo(0, 0);
+  }
   else if (a === 'paid') mutate(d => setPaid(d, id, t.checked, t.checked ? undefined : null));
   else if (a === 'delLog') mutate(() => removeRecord('log', id), 'Removed.');
   else if (a === 'del') { if (confirm('Delete this row?')) mutate(() => removeRecord(t.dataset.coll, id), 'Deleted.'); }
@@ -869,6 +1111,11 @@ document.addEventListener('change', e => {
     const v = el.dataset.t === 'num' ? num(el.value) : el.value.trim();
     return mutate(d => { const r = d[el.dataset.edit].find(x => x.id === el.dataset.id); if (r) { r[el.dataset.f] = v; touch(r); if (el.dataset.f === 'category' && el.dataset.edit === 'transactions') { const c = catByName(v); if (c) r.group = c.group; } } });
   }
+  if (el.name === 'item' && el.form?.id === 'quickForm' && !el.form.querySelector('input[name=category]:checked')) return applyGuess(el.form, guessFor(el.value, num(el.form.amount.value)));
+  if (el.dataset.salary) {
+    const v = num(el.value);
+    return mutate(() => { const s = settings(); s.incomeReceived = v; touch(s); });
+  }
   if (el.dataset.actual) {
     const v = num(el.value);
     return mutate(d => setPaid(d, el.dataset.actual, v !== null ? true : isPaid(el.dataset.actual), v));
@@ -879,6 +1126,8 @@ document.addEventListener('change', e => {
   if (el.id === 'pdfFile' && el.files[0]) { previewPDF(el.files[0]); el.value = ''; }
 });
 document.addEventListener('input', e => {
+  if (e.target.name === 'item' && e.target.form?.id === 'quickForm') { const f = e.target.form, opt = [...f.querySelectorAll('#merchants option')].some(o => o.value === e.target.value); if (opt) applyGuess(f, guessFor(e.target.value, num(f.amount.value))); }
+  if (e.target.name === 'categoryOther') e.target.form.querySelector('input[value="__other"]').checked = true;
   if (e.target.id === 'fQ') { subview.tx = {...(subview.tx || {period: ''}), q: e.target.value}; clearTimeout(vTx.t); vTx.t = setTimeout(() => { render(); const q = $('#fQ'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }, 250); }
 });
 document.addEventListener('submit', async e => {
@@ -891,14 +1140,22 @@ document.addEventListener('submit', async e => {
     const item = fd.item.trim();
     return mutate(d => d.log.push({id: newId(), updatedAt: nowIso(), date: fd.date, account: fd.account, item, amount, category: fd.category, group: catByName(fd.category)?.group || ''}), 'Logged.');
   }
-  if (f.id === 'balForm' || f.id === 'setForm' || f.id === 'lockSet') {
+  if (f.id === 'balForm' || f.id === 'setForm' || f.id === 'lockSet' || f.id === 'closeBal') {
     return mutate(d => {
       if (!d.settings.length) d.settings.push({id: 'settings'});
       const s = d.settings[0];
-      for (const [k, v] of Object.entries(fd)) s[k] = k === 'balancesAsAt' ? v : num(v);
+      for (const [k, v] of Object.entries(fd)) s[k] = ['balancesAsAt', 'paydayOverride'].includes(k) ? (v || null) : num(v);
       if (f.id === 'balForm') s.balancesAsAt = todayStr();
       touch(s);
     }, 'Saved.');
+  }
+  if (f.id === 'quickForm') {
+    const amount = num(fd.amount); if (amount === null || amount === 0) return toast('Enter an amount.');
+    const category = fd.category === '__other' ? fd.categoryOther : fd.category;
+    if (!category) return toast('Pick a category.');
+    const item = fd.item.trim(), date = fd.date || todayStr(), account = fd.account || 'Barclays';
+    if (!date.startsWith(settings().month)) toast(`That date is outside ${monthLabel(settings().month)}.`);
+    return mutate(d => d.log.push({id: newId(), updatedAt: nowIso(), date, account, item, amount, category, group: catByName(category)?.group || ''}), `Logged ${money(amount)}, ${item}.`);
   }
   if (f.id === 'catForm') return mutate(d => d.categories.push({id: newId(), updatedAt: nowIso(), name: fd.name.trim(), group: fd.group, budget: num(fd.budget) || 0, status: 'Active'}), 'Category added.');
   if (f.id === 'pwForm') {
@@ -914,4 +1171,4 @@ document.addEventListener('submit', async e => {
 /* ---------- start ---------- */
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 if (!window.isSecureContext || !crypto.subtle) $('#root').innerHTML = '<div class="lock"><div class="panel"><h1>Cannot start securely</h1><p>This browser context has no secure crypto. Open the app over HTTPS.</p></div></div>';
-else renderLock();
+else { readAddLink(); renderLock(); }

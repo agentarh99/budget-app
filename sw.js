@@ -1,6 +1,6 @@
 // Offline cache for the app shell only. Budget data never passes through here:
 // it lives encrypted in IndexedDB and the page has no network access (CSP connect-src 'none').
-const CACHE = 'vault-budget-v5';
+const CACHE = 'vault-budget-v6';
 const FILES = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png', './statements.js',
   './vendor/pdf.min.js', './vendor/pdf.worker.min.js'];

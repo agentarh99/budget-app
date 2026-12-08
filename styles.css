@@ -75,3 +75,25 @@ td select { min-width: 110px; }
 .rk { font: 600 1rem ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0; background: var(--chip); padding: 12px 6px; border-radius: 8px; text-align: center; user-select: all; -webkit-user-select: all; white-space: nowrap; overflow-x: auto; }
 .check { display: flex; gap: 10px; align-items: center; margin: 10px 0; } .check input { flex: 0 0 auto; }
 table.due td input.n { max-width: 92px; }
+/* v1.5 */
+.hero .label { color: var(--muted); font-size: .85rem; }
+.hero .big { font-size: 2.2rem; font-weight: 700; margin: 2px 0 4px; font-variant-numeric: tabular-nums; }
+.hero details { margin-top: 8px; } .hero details table { margin-top: 6px; }
+.hero-bal { margin-top: 10px; align-items: end; } .hero-bal label { display: grid; gap: 4px; } .hero-bal input { max-width: 150px; }
+.banner { border-color: var(--warn); } .banner button { margin-left: 6px; }
+tr.salary td { background: color-mix(in srgb, var(--ok) 8%, transparent); }
+.fab { position: fixed; right: 18px; bottom: calc(76px + env(safe-area-inset-bottom)); width: 56px; height: 56px; border-radius: 50%; padding: 0;
+  font-size: 1.9rem; line-height: 1; background: var(--accent); color: var(--accent-ink); border: 0; box-shadow: 0 4px 14px rgba(0,0,0,.25); z-index: 6; }
+.quick { display: grid; gap: 10px; }
+.quick .amount { font-size: 2rem; font-weight: 650; padding: 10px 12px; font-variant-numeric: tabular-nums; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-btn { border-radius: 99px; padding: 6px 12px; font-size: .85rem; }
+.opt { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+.opt input[type=radio] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.opt span { display: inline-block; padding: 7px 12px; border-radius: 99px; border: 1px solid var(--line); background: var(--panel); font-size: .88rem; cursor: pointer; }
+.opt input:checked + span { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.opt input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.opt.other select { width: auto; max-width: 200px; padding: 6px 8px; }
+button.wide { width: 100%; padding: 12px; font-size: 1.05rem; }
+.step.done { opacity: .75; } .step h2 { margin-top: 0; }
+@media (min-width: 800px) { .fab { bottom: 28px; right: 28px; } }

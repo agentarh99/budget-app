@@ -1,17 +1,27 @@
+/* Hallmark · checked: 2026-12-08 · genre: modern-minimal (inferred), scope: app
+ * floor: 0 FAIL · fixed: 40 (button ink, field edges), 39a, 48, 34, 26a, 26b, F3 · structural: printed, not rebuilt
+ * built: the project · redesign: polish · v2.0.0 */
+/* Hallmark · dismissed 41 · .panel takes its text from :root, whose --ink swaps to paper in the dark block */
+/* Hallmark · dismissed F6 · .status is a 0.78rem save-state label, not a display figure */
 :root {
-  --bg: #f5f6f8; --panel: #fff; --ink: #1b1d22; --muted: #6a6f7a; --line: #e3e5ea;
-  --accent: #0e9f6e; --accent-ink: #fff; --warn: #c2410c; --bad: #b91c1c; --ok: #0e9f6e; --chip: #eef0f3;
+  --bg: #f5f6f8; --panel: #fff; --ink: #1b1d22; --muted: #6a6f7a; --line: #e3e5ea; --field-edge: #868c97;
+  --accent: #0b7a55; --accent-ink: #fff; --warn: #c2410c; --bad: #b91c1c; --ok: #0b7a55; --chip: #eef0f3;
+  --focus: var(--accent); --shadow-fab: 0 4px 14px rgb(0 0 0 / .25);
   --radius: 12px;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  font-family: var(--font-body);
   font-size: 15px; color: var(--ink); background: var(--bg);
   -webkit-text-size-adjust: 100%;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #14161b; --panel: #1d2027; --ink: #e8e9ec; --muted: #9aa0ab; --line: #2c3039;
+  :root { --bg: #14161b; --panel: #1d2027; --ink: #e8e9ec; --muted: #9aa0ab; --line: #2c3039; --field-edge: #6b717c;
     --accent: #3ddc97; --accent-ink: #0b1f16; --warn: #fb923c; --bad: #f87171; --ok: #3ddc97; --chip: #262a33; }
 }
 * { box-sizing: border-box; }
-body { margin: 0; min-height: 100vh; padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+html, body { overflow-x: clip; }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+h1, h2 { text-wrap: balance; overflow-wrap: break-word; min-width: 0; }
 h1 { font-size: 1.35rem; margin: 0 0 .25rem; }
 h2 { font-size: 1.05rem; margin: 1.4rem 0 .5rem; }
 p { line-height: 1.45; }
@@ -30,7 +40,7 @@ th { font-size: .78rem; color: var(--muted); font-weight: 600; }
 td.num, th.num { text-align: right; white-space: nowrap; }
 .scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 input, select, button, textarea { font: inherit; color: inherit; }
-input, select, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%; min-width: 0; }
+input, select, textarea { background: var(--bg); border: 1px solid var(--field-edge); border-radius: 8px; padding: 8px 10px; width: 100%; min-width: 0; }
 td input, td select { padding: 5px 6px; }
 td input.n { text-align: right; max-width: 110px; }
 input[type=checkbox] { width: 22px; height: 22px; accent-color: var(--accent); }
@@ -38,7 +48,9 @@ button { border: 1px solid var(--line); background: var(--panel); border-radius:
 button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
 button.danger { color: var(--bad); }
 button.link { border: 0; background: none; padding: 4px 6px; color: var(--muted); }
-button:disabled { opacity: .5; cursor: default; }
+button:active:not(:disabled) { filter: brightness(.92); }
+button:disabled, button.primary:disabled { opacity: .6; cursor: not-allowed; background: var(--chip); color: var(--muted); border-color: var(--line); }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > * { flex: 0 0 auto; }
 .form { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); align-items: end; }
@@ -72,7 +84,7 @@ details summary { cursor: pointer; color: var(--muted); }
   #toast { bottom: 24px; }
 }
 td select { min-width: 110px; }
-.rk { font: 600 1rem ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0; background: var(--chip); padding: 12px 6px; border-radius: 8px; text-align: center; user-select: all; -webkit-user-select: all; white-space: nowrap; overflow-x: auto; }
+.rk { font: 600 1rem var(--font-mono); letter-spacing: 0; background: var(--chip); padding: 12px 6px; border-radius: 8px; text-align: center; user-select: all; -webkit-user-select: all; white-space: nowrap; overflow-x: auto; }
 .check { display: flex; gap: 10px; align-items: center; margin: 10px 0; } .check input { flex: 0 0 auto; }
 table.due td input.n { max-width: 92px; }
 /* v1.5 */
@@ -83,7 +95,7 @@ table.due td input.n { max-width: 92px; }
 .banner { border-color: var(--warn); } .banner button { margin-left: 6px; }
 tr.salary td { background: color-mix(in srgb, var(--ok) 8%, transparent); }
 .fab { position: fixed; right: 18px; bottom: calc(76px + env(safe-area-inset-bottom)); width: 56px; height: 56px; border-radius: 50%; padding: 0;
-  font-size: 1.9rem; line-height: 1; background: var(--accent); color: var(--accent-ink); border: 0; box-shadow: 0 4px 14px rgba(0,0,0,.25); z-index: 6; }
+  font-size: 1.9rem; line-height: 1; background: var(--accent); color: var(--accent-ink); border: 0; box-shadow: var(--shadow-fab); z-index: 6; }
 .quick { display: grid; gap: 10px; }
 .quick .amount { font-size: 2rem; font-weight: 650; padding: 10px 12px; font-variant-numeric: tabular-nums; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }

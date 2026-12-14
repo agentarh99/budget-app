@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid', 'accounts'];
@@ -705,14 +705,14 @@ function allAccounts() {
   const s = settings(), out = [];
   const mk = (base, src, fmap) => {
     const a = {...base}; Object.entries(fmap).forEach(([k, f]) => a[k] = src[f] ?? null);
-    const T = ACCT_TYPES[a.type] || ACCT_TYPES['Current account'], plans = D().debts.filter(d => d.account && d.account === a.id);
+    const T = ACCT_TYPES[a.type] || ACCT_TYPES['Current account'], allPlans = D().debts.filter(d => d.account && d.account === a.id), plans = allPlans.filter(d => d.status !== 'Closed'), closedPlans = allPlans.filter(d => d.status === 'Closed');
     const planBal = plans.some(p => p.balance != null) ? plans.reduce((x, p) => x + (p.balance || 0), 0) : null;
     const planPay = plans.some(p => p.monthly) ? plans.reduce((x, p) => x + (p.monthly || 0), 0) : null;
     const balance = a.balance ?? (T.credit ? planBal : null), monthly = a.minPayment ?? planPay;
     const available = T.revolving && a.limit ? a.limit - (balance || 0) : null, util = T.revolving && a.limit ? (balance || 0) / a.limit : null;
     const dueDate = nextDue(a.dueDay ?? plans.find(p => p.dueDay)?.dueDay);
     const dueFull = a.type === 'Credit card' ? a.statementBalance : (T.credit ? monthly : null);
-    return {...a, T, plans, balance, balFromPlans: a.balance == null && planBal != null, monthly, payFromPlans: a.minPayment == null && planPay != null, available, util, dueDate, dueFull, fmap};
+    return {...a, T, plans, closedPlans, balance, balFromPlans: a.balance == null && planBal != null, monthly, payFromPlans: a.minPayment == null && planPay != null, available, util, dueDate, dueFull, fmap};
   };
   out.push(mk({id: 'settings', builtin: true, name: 'Barclays', type: 'Current account', coll: 'settings'}, s, BUILTIN_FIELDS.Barclays));
   out.push(mk({id: 'settings', builtin: true, name: 'Amex', type: 'Credit card', coll: 'settings'}, s, BUILTIN_FIELDS.Amex));
@@ -759,6 +759,24 @@ function lenderSuggestions() {
   });
   return Object.entries(by);
 }
+const planPaid = p => (p.payments || []).reduce((x, r) => x + (r.amount || 0), 0);
+function planCard(p) {
+  const pc = promoCheck(p.promoEndDate, p.balance, p.monthly), paid = planPaid(p), pays = [...(p.payments || [])].map((r, i) => ({...r, i})).reverse();
+  const prog = p.original ? Math.min(1, Math.max(0, (p.original - (p.balance || 0)) / p.original)) : null;
+  const left = p.balance && p.monthly ? Math.ceil(p.balance / p.monthly - 1e-9) : null;
+  const f = (k, l, num = true) => `<label>${l}<input ${num ? 'class="n" inputmode="decimal" data-t="num"' : ''} data-edit="debts" data-id="${p.id}" data-f="${k}" value="${esc(p[k] ?? '')}"></label>`;
+  return `<div class="plan">
+    <div class="row between"><input class="aname" data-edit="debts" data-id="${p.id}" data-f="name" value="${esc(p.name)}" aria-label="Plan name">
+      <button class="link small" data-act="closePlan" data-id="${p.id}">Close plan</button></div>
+    ${prog !== null ? `<div class="stack"><i data-w="${prog * 100}"></i></div><p class="small">${money(p.original - (p.balance || 0))} repaid of ${money(p.original)} · ${Math.round(prog * 100)}%</p>` : ''}
+    <div class="form aform">${f('original', 'Plan amount')}${f('balance', 'Balance left')}${f('monthly', 'Monthly')}${f('dueDay', 'Due day')}
+      <label>0% ends<input type="date" data-edit="debts" data-id="${p.id}" data-f="promoEndDate" value="${esc(p.promoEndDate || '')}"></label></div>
+    <p class="small muted">${left ? `${left} payment${left === 1 ? '' : 's'} left at ${money(p.monthly)}. ` : ''}${paid ? `Logged ${money(paid)} in ${(p.payments || []).length} payment${(p.payments || []).length === 1 ? '' : 's'}.` : 'No payments logged yet.'}</p>
+    ${pc ? `<p class="small promo p-${pc.tone}">${ic('alert')} <span>${promoText(pc, p.balance)}</span></p>` : ''}
+    <div class="row paylog"><input class="n" id="pp-${p.id}" inputmode="decimal" value="${p.monthly ?? ''}" aria-label="Payment amount for ${esc(p.name)}"><button class="primary" data-act="planPay" data-id="${p.id}">Log payment</button></div>
+    ${pays.length ? `<details class="small"><summary>Payment history</summary><table>${pays.map(r => `<tr><td>${esc(fmtDay(r.date))}</td><td class="num">${money(r.amount)}</td><td><button class="link" data-act="planUndo" data-id="${p.id}" data-i="${r.i}" aria-label="Undo this payment">${ic('x')}</button></td></tr>`).join('')}</table></details>` : ''}
+  </div>`;
+}
 function vAccounts() {
   const list = allAccounts(), t = accountTotals(list), sug = lenderSuggestions();
   const field = (a, k, label, kind) => {
@@ -777,7 +795,7 @@ function vAccounts() {
     if (a.type === 'Savings' && a.rate && a.balance) return `About ${money(a.balance * a.rate / 100)} a year in interest at ${a.rate}% AER.`;
     return a.builtin ? `As at ${esc(settings().balancesAsAt ? fmtDay(settings().balancesAsAt) : 'never')}.` : '';
   };
-  const card = a => `<div class="panel acard">
+  const card = a => `<div class="panel acard ${a.T.credit && !a.builtin ? 'wide' : ''}">
     <div class="ah"><span class="tile ${a.T.tile}">${ic(a.T.i)}</span>
       <span class="pt">${a.builtin ? `<b>${esc(a.name)}</b>` : `<input class="aname" data-edit="accounts" data-id="${a.id}" data-f="name" value="${esc(a.name)}" aria-label="Account name">`}
         ${a.builtin ? `<span class="tchip ${a.T.tile}">${esc(a.type)}</span>` : `<label class="tchip ${a.T.tile}">Type <select data-edit="accounts" data-id="${a.id}" data-f="type" aria-label="Account type">${Object.keys(ACCT_TYPES).map(k => `<option ${k === a.type ? 'selected' : ''}>${k}</option>`).join('')}</select></label>`}</span>
@@ -788,8 +806,9 @@ function vAccounts() {
     <div class="form aform">${a.T.fields.map(([k, l, kind]) => field(a, k, l, kind)).join('')}</div>
     <p class="small due">${dueLine(a)}</p>
     ${(() => { const pc = promoCheck(a.promoEndDate, a.balance, a.monthly); return pc ? `<p class="small promo p-${pc.tone}">${ic('alert')} <span>${promoText(pc, a.balance)}</span></p>` : ''; })()}
-    ${a.plans.length ? `<div class="scroll"><table class="small"><tr><th>Plan</th><th class="num">Monthly</th><th class="num">Balance</th><th>0% ends</th></tr>${a.plans.map(p => { const pc = promoCheck(p.promoEndDate, p.balance, p.monthly);
-      return `<tr><td>${esc(p.name)}</td><td class="num">${money(p.monthly)}</td><td class="num">${p.balance == null ? '<span class="muted">needed</span>' : money(p.balance)}</td><td>${pc ? `<span class="chip ${{red: 'bad', amber: 'warn', green: 'ok'}[pc.tone]}">${esc(fmtShort(pc.end))}</span>` : '<span class="muted">none</span>'}</td></tr>${pc && (pc.short || pc.days < 0) ? `<tr><td colspan="4" class="muted">${promoText(pc, p.balance)}</td></tr>` : ''}`; }).join('')}</table></div>` : ''}
+    ${a.T.credit && !a.builtin ? `<div class="plans"><div class="row between"><b class="small">Plans${a.plans.length ? ` (${a.plans.length})` : ''}</b><button class="chip-btn" data-act="addPlan" data-acct="${a.id}">${ic('plus')} Add plan</button></div>
+      ${a.plans.map(planCard).join('') || '<p class="small muted">No plans yet. Add one for each purchase or agreement on this account.</p>'}
+      ${a.closedPlans.length ? `<details class="small"><summary>${a.closedPlans.length} closed plan${a.closedPlans.length === 1 ? '' : 's'}</summary>${a.closedPlans.map(p => `<div class="row between closed"><span>${esc(p.name)}, closed ${p.closedAt ? esc(fmtDay(p.closedAt)) : ''}, ${money(planPaid(p))} paid</span><button class="link" data-act="reopenPlan" data-id="${p.id}">Reopen</button></div>`).join('')}</details>` : ''}</div>` : ''}
   </div>`;
   return `<h1>Accounts</h1>
   <p class="muted small">Figures you type in, stored only in your encrypted vault. Never enter account, card or agreement numbers.</p>
@@ -908,7 +927,7 @@ function alertsList() {
     if (pc && (a.balance == null || a.balance > 0) && pc.days <= 60) out.push({tone: pc.tone === 'green' ? 'amber' : pc.tone, i: 'alert', h: pc.days < 0 ? `${a.name}: 0% has ended` : `${a.name}: 0% ends in ${pc.days} days`, p: pc.short ? `${money(pc.short)} to clear by ${fmtDay(pc.end)}.` : `Ends ${fmtDay(a.promoEndDate)}.`, go: 'data-tab="accounts"', b: 'View'});
     if (a.util != null && a.util >= 0.9) out.push({tone: 'red', i: 'card', h: `${a.name} is ${Math.round(a.util * 100)}% used`, p: `${money(a.available)} of ${money(a.limit)} left.`, go: 'data-tab="accounts"', b: 'View'});
   });
-  D().debts.forEach(d => { const pc = promoCheck(d.promoEndDate, d.balance, d.monthly);
+  D().debts.filter(d => d.status !== 'Closed').forEach(d => { const pc = promoCheck(d.promoEndDate, d.balance, d.monthly);
     if (pc && (d.balance == null || d.balance > 0) && pc.days <= 60) out.push({tone: pc.days <= 30 ? 'red' : 'amber', i: 'alert', h: pc.days < 0 ? `${d.name}: 0% has ended` : `${d.name}: 0% ends in ${pc.days} days`, p: pc.short ? `${money(pc.short)} to clear by ${fmtDay(pc.end)}.` : `Pay in full by ${fmtDay(pc.end)}.`, go: d.account ? 'data-tab="accounts"' : 'data-tab="debts"', b: 'View'}); });
   const uncat = D().transactions.filter(t => t.category === 'Uncategorised').length;
   if (uncat) out.push({tone: 'blue', i: 'tag', h: `${uncat} line${uncat === 1 ? '' : 's'} to categorise`, p: 'From your imported statements.', go: 'data-tab="tx"', b: 'Sort'});
@@ -1012,7 +1031,7 @@ function vHome() {
   const spend = rows.filter(r => spendGroups.includes(r.c.group)).reduce((a, r) => a + r.avg, 0);
   const saved = rows.filter(r => r.c.group === 'Savings & investing').reduce((a, r) => a + r.avg, 0);
   const income = rows.filter(r => r.c.group === 'Income').reduce((a, r) => a + r.avg, 0);
-  const debt = D().debts.reduce((a, d) => a + (d.balance || 0), 0);
+  const debt = D().debts.filter(d => d.status !== 'Closed').reduce((a, d) => a + (d.balance || 0), 0);
   const essentials = rows.filter(r => ['Fixed', 'Variable essentials'].includes(r.c.group)).reduce((a, r) => a + r.avg, 0);
   const ef = essentials ? (s.rainyDay || 0) / essentials : 0;
   const ended = todayStr().slice(0, 7) > s.month;
@@ -1102,7 +1121,7 @@ function vTx() {
 
 function vDebts() {
   const m = settings().month;
-  const rows = D().debts.map(d => {
+  const rows = D().debts.filter(d => d.status !== 'Closed').map(d => {
     const left = d.balance && d.monthly ? Math.ceil(d.balance / d.monthly - 1e-9) : null;
     return {d, left, last: left ? addMonths(m, left - 1) : null};
   });
@@ -1435,6 +1454,15 @@ document.addEventListener('click', async e => {
   else if (a === 'delLog') mutate(() => removeRecord('log', id), 'Removed.');
   else if (a === 'del') { if (confirm('Delete this row?')) mutate(() => removeRecord(t.dataset.coll, id), 'Deleted.'); }
   else if (a === 'add') mutate(d => d[t.dataset.coll].push({id: newId(), updatedAt: nowIso(), name: '', item: ''}));
+  else if (a === 'addPlan') { const acc = D().accounts.find(r => r.id === t.dataset.acct); mutate(d => d.debts.push({id: newId(), updatedAt: nowIso(), name: 'New plan', lender: acc?.name || '', account: t.dataset.acct}), 'Plan added. Name it and add its figures.'); }
+  else if (a === 'planPay') {
+    const amt = num($(`#pp-${id}`)?.value); if (!amt || amt <= 0) return toast('Enter the payment amount.');
+    mutate(d => { const r = d.debts.find(x => x.id === id); if (!r) return; (r.payments ||= []).push({date: todayStr(), amount: amt}); if (r.balance != null) r.balance = Math.max(0, Math.round((r.balance - amt) * 100) / 100); touch(r); },
+      `Logged ${money(amt)}.`);
+  }
+  else if (a === 'planUndo') mutate(d => { const r = d.debts.find(x => x.id === id), i = +t.dataset.i; if (!r?.payments?.[i]) return; const [x] = r.payments.splice(i, 1); if (r.balance != null) r.balance = Math.round((r.balance + x.amount) * 100) / 100; touch(r); }, 'Payment removed.');
+  else if (a === 'closePlan') { if (confirm('Close this plan? It moves to closed plans and stops counting. You can reopen it.')) mutate(d => { const r = d.debts.find(x => x.id === id); if (r) { r.status = 'Closed'; r.closedAt = todayStr(); touch(r); } }, 'Plan closed.'); }
+  else if (a === 'reopenPlan') mutate(d => { const r = d.debts.find(x => x.id === id); if (r) { r.status = ''; r.closedAt = null; touch(r); } }, 'Plan reopened.');
   else if (a === 'acctFromLender') {
     const l = t.dataset.lender, ds = lenderSuggestions().find(([k]) => k === l)?.[1] || [], nid = newId();
     mutate(d => { d.accounts.push({id: nid, updatedAt: nowIso(), name: l, type: 'Retail credit'}); ds.forEach(x => { const r = d.debts.find(y => y.id === x.id); if (r) { r.account = nid; touch(r); } }); }, `Added ${l} with ${ds.length} plan${ds.length === 1 ? '' : 's'}. Set its type and limit.`);

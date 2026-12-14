@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '2.0.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid'];
@@ -204,7 +204,7 @@ function removeRecord(coll, id) { D()[coll] = D()[coll].filter(r => r.id !== id)
 /* ---------- lock / unlock ---------- */
 function lock(reason) {
   if (session) { if (session.raw) session.raw.fill(0); session.raw = null; session.key = null; session.state = null; }
-  session = null;
+  session = null; ui.pop = null; ui.drawer = false; ui.glide = null;
   document.body.classList.remove('unlocked');
   $('#root').innerHTML = '';
   renderLock(reason);
@@ -678,15 +678,181 @@ function closeTodo() {
 }
 
 /* ---------- rendering ---------- */
-const TABS = [['home', 'Home'], ['log', 'This month'], ['budget', 'Budget'], ['tx', 'Transactions'], ['debts', 'Debts'], ['more', 'More']];
+/* ---------- v2 shell: glass sidebar, quick-action rail, pop-overs, phone dock ---------- */
+const ICON = {
+  spark: '<path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"/>',
+  home: '<path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1H15v-6H9v6H4.5a1 1 0 0 1-1-1z"/>',
+  month: '<rect x="3.5" y="4.5" width="17" height="16" rx="2.5"/><path d="M3.5 9.5h17M8 2.5v4M16 2.5v4M9 15l2 2 4-4"/>',
+  tx: '<path d="M4 7.5h14M4 7.5l3.5-3.5M4 7.5 7.5 11M20 16.5H6m14 0-3.5-3.5m3.5 3.5L16.5 20"/>',
+  budget: '<path d="M11 3.5a8.5 8.5 0 1 0 9.5 9.5H11z"/><path d="M14.5 2.8a8.5 8.5 0 0 1 6.7 6.7h-6.7z"/>',
+  debts: '<path d="M3 7l6 6 4-4 8 8"/><path d="M21 11.5V17h-5.5"/>',
+  payments: '<rect x="3.5" y="4.5" width="17" height="16" rx="2.5"/><path d="M3.5 9.5h17M8 2.5v4M16 2.5v4M8 14h2M14 14h2M8 17.5h2"/>',
+  subs: '<path d="M17 2.5l3 3-3 3"/><path d="M4 11V9.5a4 4 0 0 1 4-4h12"/><path d="M7 21.5l-3-3 3-3"/><path d="M20 13v1.5a4 4 0 0 1-4 4H4"/>',
+  sinking: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r=".8"/>',
+  history: '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3.5 3.5V8H8"/><path d="M12 7.5V12l3 2"/>',
+  close: '<circle cx="12" cy="12" r="8.5"/><path d="M8 12.5l2.7 2.7L16 9.8"/>',
+  import: '<path d="M12 15V3.5m0 0-4 4m4-4 4 4"/><path d="M4 16v2.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V16"/>',
+  download: '<path d="M12 3.5V15m0 0-4-4m4 4 4-4"/><path d="M4 16v2.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V16"/>',
+  sync: '<path d="M7 18.5a4.5 4.5 0 0 1-.7-8.95A6 6 0 0 1 17.8 8a4.75 4.75 0 0 1-.3 10.5z"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/>',
+  security: '<path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.4-7.5 9.5-4.3-1.1-7.5-4.9-7.5-9.5V6z"/><path d="M9 12l2 2 4-4"/>',
+  lock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  balance: '<path d="M7.5 20V4m0 0L4 7.5M7.5 4 11 7.5M16.5 4v16m0 0 3.5-3.5M16.5 20 13 16.5"/>',
+  bell: '<path d="M6 9a6 6 0 0 1 12 0c0 6.5 2.5 8.5 2.5 8.5h-17S6 15.5 6 9"/><path d="M10.3 20.5a2 2 0 0 0 3.4 0"/>',
+  chevL: '<path d="M14.5 6l-6 6 6 6"/>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h10"/>',
+  card: '<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6 15h4"/>',
+  wallet: '<path d="M4 7.5V7a2 2 0 0 1 2-2h11v2.5"/><rect x="3" y="7.5" width="18" height="12.5" rx="2.5"/><path d="M16 13.8h2"/>',
+  pen: '<path d="M12 20.5h8.5"/><path d="M16.5 3.8a2.1 2.1 0 0 1 3 3L7.3 19 3.5 20l1-3.8z"/>',
+  tag: '<path d="M20.4 13.6l-6.8 6.8a2 2 0 0 1-2.8 0L3.5 13.1V3.5h9.6l7.3 7.3a2 2 0 0 1 0 2.8z"/><circle cx="8" cy="8" r="1.5"/>',
+  file: '<path d="M14 3H6.5A2.5 2.5 0 0 0 4 5.5v13A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V9z"/><path d="M14 3v6h6M8.5 13.5h7M8.5 17h5"/>',
+  alert: '<path d="M12 3.5 2.5 20h19z"/><path d="M12 10v4.5M12 17.3v.2"/>',
+};
+const ic = (k, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICON[k] || ''}</svg>`;
+const ui = {collapsed: (() => { try { return localStorage.getItem('budget.ui.mini') === '1'; } catch { return false; } })(), pop: null, drawer: false, glide: null, glideKey: null, navScroll: 0};
+const isDesk = () => matchMedia('(min-width: 900px)').matches;
+
+function activeKey() { return view === 'more' ? 'more:' + (subview.more === 'reconcile' ? 'close' : (subview.more || 'close')) : view; }
+function navModel() {
+  const s = settings(), ms = monthSummary(), x = safeToSpend(), ended = todayStr().slice(0, 7) > s.month;
+  const unticked = ms.due.filter(p => !isPaid(p.id)).length, uncat = D().transactions.filter(t => t.category === 'Uncategorised').length;
+  return [
+    {items: [{k: 'home', tab: 'home', l: 'Home', i: 'home', dot: x.overdue.length > 0}, {k: 'log', tab: 'log', l: 'This month', i: 'month', n: monthLog().length || ''}]},
+    {h: 'Money', items: [{k: 'tx', tab: 'tx', l: 'Transactions', i: 'tx', n: uncat || ''}, {k: 'budget', tab: 'budget', l: 'Budget', i: 'budget'}, {k: 'debts', tab: 'debts', l: 'Debts', i: 'debts'}]},
+    {h: 'Accounts', accounts: [
+      {tile: 's-blue', i: 'card', l: 'Barclays', v: money(s.barclaysBalance), attr: 'data-pop="bal"', dot: ms.unloggedB > 1},
+      {tile: 's-ink', i: 'card', l: 'Amex', v: money(s.amexBalance), attr: 'data-pop="bal"', dot: ms.unloggedA > 1},
+      {tile: x.safe < 0 ? 's-red' : 's-green', i: 'wallet', l: 'Safe to spend', v: money(x.safe), attr: 'data-tab="home"'}]},
+    {h: 'Planning', items: [{k: 'more:payments', sub: 'payments', l: 'Payment calendar', i: 'payments', n: unticked || ''}, {k: 'more:subs', sub: 'subs', l: 'Subscriptions', i: 'subs'},
+      {k: 'more:sinking', sub: 'sinking', l: 'Sinking funds', i: 'sinking'}, {k: 'more:history', sub: 'history', l: 'History', i: 'history'}]},
+    {h: 'Month end', items: [{k: 'more:close', sub: 'close', l: 'Close the month', i: 'close', dot: ended}, {k: 'more:import', sub: 'import', l: 'Import statements', i: 'import'}]},
+    {h: 'Vault', items: [{k: 'more:sync', sub: 'sync', l: 'Backup and sync', i: 'sync'}, {k: 'more:settings', sub: 'settings', l: 'Settings', i: 'settings'}, {k: 'more:security', sub: 'security', l: 'Security', i: 'security'}]},
+  ];
+}
+function quickButtons(nAlerts, skipAdd) {
+  const q = (k, i, l) => `<button class="rb ${k === 'add' ? 'rb-add' : ''} ${ui.pop === k ? 'on' : ''}" data-pop="${k}" aria-label="${l}" title="${l}" aria-expanded="${ui.pop === k}">${ic(k === 'add' && ui.pop === 'add' ? 'x' : i)}${k === 'alerts' && nAlerts ? `<i class="pip">${nAlerts}</i>` : ''}</button>`;
+  return (skipAdd ? '' : q('add', 'plus', 'Quick add')) + q('bal', 'balance', 'Update balances') + q('alerts', 'bell', 'Notifications') + q('export', 'download', 'Export a backup');
+}
+function vSide(key, nAlerts) {
+  const model = navModel(); let label = 'Home';
+  const item = it => { const on = it.k === key; if (on) label = it.l;
+    return `<button class="ni ${on ? 'on' : ''}" ${it.sub ? `data-sub="${it.sub}"` : `data-tab="${it.tab}"`} title="${esc(it.l)}"${on ? ' aria-current="page"' : ''}>${ic(it.i)}<span class="lbl">${esc(it.l)}</span>${it.n ? `<span class="cnt">${esc(it.n)}</span>` : ''}${it.dot ? '<i class="dot" aria-label="needs attention"></i>' : ''}</button>`; };
+  const acct = a => `<button class="ni acct" ${a.attr} title="${esc(`${a.l} ${a.v}`)}"><span class="tile ${a.tile}">${ic(a.i)}</span><span class="lbl">${esc(a.l)}</span><span class="amt">${esc(a.v)}</span>${a.dot ? '<i class="dot" aria-label="unlogged spend"></i>' : ''}</button>`;
+  const secs = model.map(sec => `${sec.h ? `<div class="sh">${esc(sec.h)}</div>` : ''}${sec.accounts ? sec.accounts.map(acct).join('') : sec.items.map(item).join('')}`).join('');
+  return `<aside class="side ${ui.collapsed ? 'mini' : ''} ${ui.drawer ? 'open' : ''}" aria-label="Main menu">
+    <div class="nav">
+      <div class="brand"><button class="logo" data-ui="${ui.collapsed ? 'collapse' : 'none'}" aria-label="${ui.collapsed ? 'Expand menu' : 'Budget'}" title="${ui.collapsed ? 'Expand (⌘B)' : 'Budget'}">${ic('spark')}</button><b>Budget</b>
+        <button class="chev desk" data-ui="collapse" aria-label="Collapse menu" title="Collapse (⌘B)">${ic('chevL')}</button>
+        <button class="chev mobx" data-ui="close" aria-label="Close menu">${ic('x')}</button></div>
+      <div class="miniq">${quickButtons(nAlerts)}</div>
+      <div class="navscroll"><span class="glide" aria-hidden="true"></span>${secs}</div>
+      <div class="foot"><span class="avatar">${ic('security')}</span><span class="who"><b>Encrypted</b><span>Version ${APP_VERSION}</span></span>
+        <button class="rb lockb" data-act="lock" aria-label="Lock now" title="Lock now">${ic('lock')}</button></div>
+    </div>
+    <div class="rail">${quickButtons(nAlerts)}<span class="railtext">${esc(label)}</span></div>
+  </aside>`;
+}
+function vDock(key) {
+  const d = (k, i, l) => `<button class="di ${key === k ? 'on' : ''}" data-tab="${k}" aria-label="${l}">${ic(i)}<span>${l}</span></button>`;
+  return `<nav class="dock mob" aria-label="Sections">${d('home', 'home', 'Home')}${d('log', 'month', 'This month')}
+    <button class="di di-add ${ui.pop === 'add' ? 'on' : ''}" data-pop="add" aria-label="Quick add" aria-expanded="${ui.pop === 'add'}">${ic(ui.pop === 'add' ? 'x' : 'plus')}</button>
+    ${d('budget', 'budget', 'Budget')}<button class="di ${ui.drawer || key.startsWith('more:') || ['tx', 'debts'].includes(key) ? 'on' : ''}" data-ui="drawer" aria-label="Menu">${ic('menu')}<span>More</span></button></nav>`;
+}
+function exportAge() {
+  const m = /(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(settings().lastExport || '');
+  return m ? daysBetween(`${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`, todayStr()) : Infinity;
+}
+function alertsList() {
+  const s = settings(), out = [], t = todayStr(), ms = monthSummary(), x = safeToSpend(), b = budgetPosition();
+  if (t.slice(0, 7) > s.month) out.push({tone: 'amber', i: 'close', h: `${monthLabel(s.month)} has ended`, p: 'Close it when both statements are in.', go: 'data-sub="close"', b: 'Close'});
+  if (x.overdue.length) out.push({tone: 'red', i: 'payments', h: `${x.overdue.length} bill${x.overdue.length === 1 ? '' : 's'} not ticked`, p: 'Due before today, so still counted as going out.', go: 'data-tab="home"', b: 'Review'});
+  if (x.late) out.push({tone: 'amber', i: 'wallet', h: 'Salary not ticked', p: `It was due ${fmtDay(x.payday)}.`, go: 'data-tab="home"', b: 'Tick'});
+  if (x.stale) out.push({tone: 'amber', i: 'balance', h: 'Balances out of date', p: s.balancesAsAt ? `Last updated ${fmtDay(s.balancesAsAt)}.` : 'Never updated.', go: 'data-pop="bal"', b: 'Update'});
+  const unl = Math.max(0, ms.unloggedB) + Math.max(0, ms.unloggedA);
+  if (!x.stale && unl > 1) out.push({tone: 'blue', i: 'pen', h: `${money(unl)} not logged`, p: 'Gone from your accounts but not in a category yet.', go: 'data-tab="log"', b: 'Log'});
+  b.top.filter(r => r.so - r.c.budget > b.tol).slice(0, 3).forEach(r => out.push({tone: 'red', i: 'budget', h: `${r.c.name} over budget`, p: `${money(r.so)} of ${money(r.c.budget)} so far.`, go: 'data-tab="home"', b: 'View'}));
+  const uncat = D().transactions.filter(t => t.category === 'Uncategorised').length;
+  if (uncat) out.push({tone: 'blue', i: 'tag', h: `${uncat} line${uncat === 1 ? '' : 's'} to categorise`, p: 'From your imported statements.', go: 'data-tab="tx"', b: 'Sort'});
+  const age = exportAge();
+  if (age > 7) out.push({tone: 'amber', i: 'download', h: 'Back up your vault', p: age === Infinity ? 'No backup exported yet.' : `Last backup ${Math.round(age)} days ago.`, go: 'data-pop="export"', b: 'Export'});
+  return out;
+}
+function vPop(k, alerts) {
+  const s = settings();
+  const item = (tone, i, h, p, attr) => `<button class="pi" ${attr}><span class="tile t-${tone}">${ic(i)}</span><span class="pt"><b>${h}</b><span>${p}</span></span></button>`;
+  let inner;
+  if (k === 'add') inner = `<div class="ph">Quick add</div>
+    ${item('green', 'pen', 'Add a spend', 'Card or cash, in a couple of taps', 'data-tab="add"')}
+    ${item('blue', 'month', 'Log a one-off', 'On This month, with date and account', 'data-tab="log"')}
+    ${item('orange', 'file', 'Import a statement', 'Barclays or Amex PDF', 'data-sub="import"')}
+    ${item('slate', 'payments', 'Add a scheduled bill', 'Goes into the payment calendar', 'data-sub="payments"')}
+    ${item('violet', 'tag', 'Add a category', 'With a monthly budget', 'data-tab="budget"')}`;
+  else if (k === 'bal') { const x = safeToSpend();
+    inner = `<div class="ph">Update balances</div>
+    <form id="popBal" class="pform" autocomplete="off">
+      <label class="acctrow"><span class="tile s-blue">${ic('card')}</span><span class="pt"><b>Barclays</b><span>Current account</span></span><input name="barclaysBalance" inputmode="decimal" value="${s.barclaysBalance ?? ''}" aria-label="Barclays balance"></label>
+      <div class="swap">${ic('balance')}</div>
+      <label class="acctrow"><span class="tile s-ink">${ic('card')}</span><span class="pt"><b>Amex</b><span>Amount owed</span></span><input name="amexBalance" inputmode="decimal" value="${s.amexBalance ?? ''}" aria-label="Amex balance"></label>
+      <div class="safe"><span>Safe to spend until payday</span><b class="${x.safe < 0 ? 'neg' : ''}">${money(x.safe)}</b></div>
+      <button class="primary wide">Save balances</button>
+      <p class="small muted">Last updated ${s.balancesAsAt ? esc(fmtDay(s.balancesAsAt)) : 'never'}.</p></form>`; }
+  else if (k === 'alerts') inner = `<div class="ph">Notifications ${alerts.length ? `<span class="pc">${alerts.length}</span>` : ''}</div>
+    ${alerts.map(a => `<div class="pa"><span class="tile t-${a.tone}">${ic(a.i)}</span><span class="pt"><b>${esc(a.h)}</b><span>${esc(a.p)}</span></span><button class="pbtn" ${a.go}>${esc(a.b)}</button></div>`).join('') || '<p class="empty">All clear. Nothing needs you right now.</p>'}`;
+  else inner = `<div class="ph">Export</div>
+    <div class="opt1"><span class="tile t-blue">${ic('security')}</span><span class="pt"><b>Encrypted backup</b><span>Opens only with your passphrase or recovery key</span></span><span class="radio" aria-hidden="true"></span></div>
+    <p class="small muted">Last export: ${esc(s.lastExport || 'never')}. Save it to iCloud Drive, then import it on your other device.</p>
+    <button class="primary wide" data-act="export">${ic('download')} Download backup</button>
+    <button class="link wide" data-sub="sync">How backup and sync work</button>`;
+  return `<div class="pop pop-${k}" role="dialog" aria-label="${{add: 'Quick add', bal: 'Update balances', alerts: 'Notifications', export: 'Export'}[k]}">${inner}</div>`;
+}
+function placeChrome(key) {
+  const ns = $('.navscroll'); if (ns) ns.scrollTop = ui.navScroll;
+  const g = $('.side .glide'), on = $('.side .navscroll .ni.on');
+  if (g) {
+    if (!on) { g.style.opacity = 0; ui.glide = null; }
+    else {
+      const top = on.offsetTop, h = on.offsetHeight;
+      g.style.height = h + 'px'; g.style.opacity = 1;
+      if (ui.glide !== null && ui.glideKey !== key) { g.style.transition = 'none'; g.style.transform = `translateY(${ui.glide}px)`; void g.offsetHeight; g.style.transition = ''; }
+      g.style.transform = `translateY(${top}px)`; ui.glide = top; ui.glideKey = key;
+    }
+  }
+  const pop = $('.pop');
+  if (pop && isDesk()) {
+    const a = [...document.querySelectorAll(`.side [data-pop="${ui.pop}"].rb`)].find(el => el.offsetParent);
+    if (a) { const r = a.getBoundingClientRect(); pop.style.left = `${r.right + 14}px`; pop.style.top = `${Math.max(16, Math.min(r.top - 6, innerHeight - pop.offsetHeight - 16))}px`; }
+    pop.querySelector('input')?.focus();
+  }
+}
+addEventListener('keydown', e => {
+  if (!session || !D().categories.length) return;
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') { e.preventDefault(); ui.collapsed = !ui.collapsed; try { localStorage.setItem('budget.ui.mini', ui.collapsed ? '1' : '0'); } catch {} render(); }
+  else if (e.key === 'Escape' && (ui.pop || ui.drawer)) { ui.pop = null; ui.drawer = false; render(); }
+});
+addEventListener('resize', () => { if (ui.pop && session) placeChrome(activeKey()); });
+
+
 function render() {
   if (!session) return;
   const s = settings();
-  const statusChip = s.month ? `<span class="chip ${s.status === 'Reconciled' ? 'ok' : 'warn'} status">${esc(monthLabel(s.month))}: ${esc(s.status || 'Provisional')}</span>` : '';
+  const statusChip = s.month ? `<span class="chip ${s.status === 'Reconciled' ? 'ok' : 'warn'} status"><span class="cm">${esc(monthLabel(s.month))}: </span>${esc(s.status || 'Provisional')}</span>` : '';
   const body = {home: vHome, add: vAdd, log: vLog, budget: vBudget, tx: vTx, debts: vDebts, more: vMore}[view]();
-  $('#root').innerHTML = `<nav class="tabs">${TABS.map(([k, l]) => `<button data-tab="${k}" class="${view === k ? 'on' : ''}">${l}</button>`).join('')}</nav>
-    <div class="wrap"><header class="top"><div>${statusChip}</div><button class="link" data-act="lock" title="Lock now">Lock</button></header>${body}</div>
-    ${view !== 'add' && D().categories.length ? '<button class="fab" data-tab="add" aria-label="Add a spend">+</button>' : ''}`;
+  const ns = $('.navscroll'); if (ns) ui.navScroll = ns.scrollTop;
+  if (!D().categories.length) {
+    $('#root').innerHTML = `<div class="wrap solo"><header class="top"><div>${statusChip}</div><button class="link" data-act="lock">Lock</button></header>${body}</div>`;
+  } else {
+    const key = activeKey(), alerts = alertsList();
+    $('#root').innerHTML = `<div class="shell ${ui.collapsed ? 'is-mini' : ''}">
+      ${vSide(key, alerts.length)}
+      <div class="wrap"><header class="top"><div class="row"><button class="qb mob" data-ui="drawer" aria-label="Open menu">${ic('menu')}</button>${statusChip}</div>
+        <div class="row mob qrow">${quickButtons(alerts.length, true)}</div></header>${body}</div>
+      ${vDock(key)}
+      ${ui.pop || ui.drawer ? '<div class="scrim" data-ui="close"></div>' : ''}
+      ${ui.pop ? vPop(ui.pop, alerts) : ''}</div>`;
+    placeChrome(key);
+  }
   if (view === 'add') { const f = $('#quickForm'); if (f && !pendingAdd?.amount) f.amount.focus(); pendingAdd = null; }
   document.querySelectorAll('.bar > i[data-w], .stack > i[data-w]').forEach(i => i.style.width = Math.min(100, Math.max(0, +i.dataset.w)) + '%');
   document.querySelectorAll('.stack > s[data-l]').forEach(i => i.style.left = Math.min(100, Math.max(0, +i.dataset.l)) + '%');
@@ -1092,10 +1258,22 @@ function setPaid(d, pid, paid, actual) {
 /* ---------- events ---------- */
 document.addEventListener('click', async e => {
   if (!session) return;
-  const t = e.target.closest('[data-tab],[data-sub],[data-act]'); if (!t) return;
-  if (t.dataset.tab) { view = t.dataset.tab; subview.closed = null; render(); scrollTo(0, 0); return; }
-  if (t.dataset.sub) { view = 'more'; subview.more = t.dataset.sub; render(); return; }
+  const u = e.target.closest('[data-pop],[data-ui]');
+  if (u) {
+    if (u.dataset.pop) { ui.pop = ui.pop === u.dataset.pop ? null : u.dataset.pop; ui.drawer = false; }
+    else if (u.dataset.ui === 'collapse') { ui.collapsed = !ui.collapsed; try { localStorage.setItem('budget.ui.mini', ui.collapsed ? '1' : '0'); } catch {} }
+    else if (u.dataset.ui === 'drawer') { ui.drawer = !ui.drawer; ui.pop = null; }
+    else if (u.dataset.ui === 'close') { ui.pop = null; ui.drawer = false; }
+    else return;
+    return render();
+  }
+  const t = e.target.closest('[data-tab],[data-sub],[data-act]');
+  if (ui.pop && !e.target.closest('.pop')) { ui.pop = null; render(); if (!t) return; }
+  if (!t) return;
+  if (t.dataset.tab) { view = t.dataset.tab; subview.closed = null; ui.pop = null; ui.drawer = false; render(); scrollTo(0, 0); return; }
+  if (t.dataset.sub) { view = 'more'; subview.more = t.dataset.sub; ui.pop = null; ui.drawer = false; render(); scrollTo(0, 0); return; }
   const a = t.dataset.act, id = t.dataset.id;
+  if (t.closest('.pop')) ui.pop = null;
   if (a === 'lock') lock('Locked.');
   else if (a === 'goImport') { view = 'more'; subview.more = 'import'; render(); }
   else if (a === 'salary') mutate(() => { const s = settings(); s.incomeReceived = t.checked ? (s.income || 0) : null; touch(s); }, t.checked ? 'Salary ticked. Update your Barclays balance when it shows.' : null);
@@ -1117,7 +1295,7 @@ document.addEventListener('click', async e => {
   else if (a === 'delLog') mutate(() => removeRecord('log', id), 'Removed.');
   else if (a === 'del') { if (confirm('Delete this row?')) mutate(() => removeRecord(t.dataset.coll, id), 'Deleted.'); }
   else if (a === 'add') mutate(d => d[t.dataset.coll].push({id: newId(), updatedAt: nowIso(), name: '', item: ''}));
-  else if (a === 'export') exportBackup();
+  else if (a === 'export') { await exportBackup(); render(); }
   else if (a === 'bioOn') {
     session.suspendLock = true;
     try { const w = await enrollBio(); session.wraps = {...session.wraps, bio: w}; await persist(); toast(`${bioName()} unlock is on.`); }
@@ -1189,12 +1367,13 @@ document.addEventListener('submit', async e => {
     const item = fd.item.trim();
     return mutate(d => d.log.push({id: newId(), updatedAt: nowIso(), date: fd.date, account: fd.account, item, amount, category: fd.category, group: catByName(fd.category)?.group || ''}), 'Logged.');
   }
-  if (f.id === 'balForm' || f.id === 'setForm' || f.id === 'lockSet' || f.id === 'closeBal') {
+  if (f.closest('.pop')) ui.pop = null;
+  if (['balForm', 'popBal', 'setForm', 'lockSet', 'closeBal'].includes(f.id)) {
     return mutate(d => {
       if (!d.settings.length) d.settings.push({id: 'settings'});
       const s = d.settings[0];
       for (const [k, v] of Object.entries(fd)) s[k] = ['balancesAsAt', 'paydayOverride'].includes(k) ? (v || null) : num(v);
-      if (f.id === 'balForm') s.balancesAsAt = todayStr();
+      if (f.id === 'balForm' || f.id === 'popBal') s.balancesAsAt = todayStr();
       touch(s);
     }, 'Saved.');
   }

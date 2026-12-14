@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid', 'accounts'];
@@ -461,6 +461,7 @@ function reconcile() {
 
 /* ---------- payday and safe to spend (v1.5) ---------- */
 const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const fmtShort = s => new Date(s + 'T12:00').toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: '2-digit'});
 const fmtDay = s => new Date(s + 'T12:00').toLocaleDateString('en-GB', {weekday: 'short', day: 'numeric', month: 'short'});
 function mondayDates(m) { const [y, mo] = m.split('-').map(Number), out = []; for (let d = 1; d <= 31; d++) { const x = new Date(y, mo - 1, d); if (x.getMonth() !== mo - 1) break; if (x.getDay() === 1) out.push(ymd(x)); } return out; }
 // Payday day of the month: your setting, else the usual day your salary has landed on.
@@ -686,8 +687,9 @@ function closeTodo() {
 const ACCT_TYPES = {
   'Current account': {tile: 's-blue', i: 'card', credit: false, fields: [['balance', 'Balance']]},
   'Savings': {tile: 's-green', i: 'sinking', credit: false, fields: [['balance', 'Balance'], ['rate', 'Interest rate (AER %)']]},
-  'Credit card': {tile: 's-ink', i: 'card', credit: true, revolving: true, fields: [['balance', 'Balance owed'], ['limit', 'Credit limit'], ['statementBalance', 'Statement balance'], ['minPayment', 'Minimum payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)']]},
-  'Retail credit': {tile: 's-orange', i: 'tag', credit: true, revolving: true, fields: [['balance', 'Balance owed'], ['limit', 'Credit limit'], ['minPayment', 'Monthly payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)']]},
+  'Credit card': {tile: 's-ink', i: 'card', credit: true, revolving: true, fields: [['balance', 'Balance owed'], ['limit', 'Credit limit'], ['statementBalance', 'Statement balance'], ['minPayment', 'Minimum payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)'], ['promoEndDate', '0% offer ends', 'date']]},
+  'Retail credit': {tile: 's-orange', i: 'tag', credit: true, revolving: true, fields: [['balance', 'Balance owed'], ['limit', 'Credit limit'], ['minPayment', 'Monthly payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)'], ['promoEndDate', '0% ends (pay in full by)', 'date']]},
+  'BNPL': {tile: 's-pink', i: 'wallet', credit: true, revolving: true, fields: [['balance', 'Balance owed'], ['limit', 'Spending limit'], ['minPayment', 'Monthly payment'], ['dueDay', 'Payment due day'], ['promoEndDate', '0% ends (pay in full by)', 'date'], ['rate', 'Rate after 0% (APR %)']]},
   'Loan': {tile: 's-violet', i: 'debts', credit: true, fields: [['balance', 'Balance owed'], ['minPayment', 'Monthly payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)'], ['endMonth', 'Final payment (YYYY-MM)', 'text']]},
 };
 const BUILTIN_FIELDS = {Barclays: {balance: 'barclaysBalance'},
@@ -714,7 +716,7 @@ function allAccounts() {
   };
   out.push(mk({id: 'settings', builtin: true, name: 'Barclays', type: 'Current account', coll: 'settings'}, s, BUILTIN_FIELDS.Barclays));
   out.push(mk({id: 'settings', builtin: true, name: 'Amex', type: 'Credit card', coll: 'settings'}, s, BUILTIN_FIELDS.Amex));
-  (D().accounts || []).forEach(r => { const f = {}; ['balance', 'limit', 'statementBalance', 'minPayment', 'dueDay', 'rate', 'endMonth'].forEach(k => f[k] = k);
+  (D().accounts || []).forEach(r => { const f = {}; ['balance', 'limit', 'statementBalance', 'minPayment', 'dueDay', 'rate', 'endMonth', 'promoEndDate'].forEach(k => f[k] = k);
     out.push(mk({id: r.id, name: r.name || 'Account', type: r.type || 'Current account', note: r.note, coll: 'accounts'}, r, f)); });
   return out;
 }
@@ -726,6 +728,22 @@ function accountTotals(list = allAccounts()) {
   const in30 = d => d && daysBetween(d, todayStr()) <= 30;
   const due = list.filter(a => a.dueFull && in30(a.dueDate)).reduce((x, a) => x + a.dueFull, 0);
   return {cash, owed, limit, used, available: limit - used, util: limit ? used / limit : null, due};
+}
+// 0% deadline check: what the planned payments clear before the date, and what would be left to pay in full.
+function promoCheck(end, balance, monthly) {
+  if (!end) return null;
+  const days = Math.round((new Date(end + 'T12:00') - new Date(todayStr() + 'T12:00')) / 86400000);
+  const months = Math.max(0, Math.floor(days / 30.44)), cleared = Math.min(balance || 0, (monthly || 0) * months);
+  const short = balance != null ? Math.max(0, Math.round((balance - cleared) * 100) / 100) : null;
+  const tone = days < 0 ? 'red' : days <= 30 ? 'red' : days <= 60 ? 'amber' : (short > 0 ? 'amber' : 'green');
+  return {end, days, months, cleared, short, tone};
+}
+function promoText(pc, balance) {
+  if (!pc) return '';
+  if (pc.days < 0) return `0% ended ${fmtDay(pc.end)}. Interest may now apply${balance ? ` on ${money(balance)}` : ''}.`;
+  const when = `0% ends ${new Date(pc.end + 'T12:00').toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: 'numeric'})} (${pc.days} day${pc.days === 1 ? '' : 's'})`;
+  if (balance == null) return `${when}. Add the balance to check it will be cleared.`;
+  return pc.short > 0 ? `${when}. Planned payments clear ${money(pc.cleared)}, leaving <b>${money(pc.short)}</b> to pay in full by then.` : `${when}. Planned payments clear it in time.`;
 }
 const utilTone = u => u == null ? '' : u >= 0.75 ? 'over' : u >= 0.3 ? 'near' : '';
 function acctSummary(a) {
@@ -744,7 +762,9 @@ function lenderSuggestions() {
 function vAccounts() {
   const list = allAccounts(), t = accountTotals(list), sug = lenderSuggestions();
   const field = (a, k, label, kind) => {
-    const f = a.fmap[k], v = a.builtin ? settings()[f] : (D().accounts.find(r => r.id === a.id) || {})[k];
+    const f = a.fmap[k]; if (!f) return '';
+    if (kind === 'date') return `<label>${esc(label)}<input type="date" data-edit="${a.coll}" data-id="${a.id}" data-f="${f}" value="${esc((D().accounts.find(r => r.id === a.id) || {})[k] || '')}"></label>`;
+    const v = a.builtin ? settings()[f] : (D().accounts.find(r => r.id === a.id) || {})[k];
     const ph = k === 'balance' && a.T.credit && a.plans.length ? 'from plans' : k === 'minPayment' && a.plans.length ? 'from plans' : '';
     return `<label>${esc(label)}<input ${kind === 'text' ? '' : 'class="n" inputmode="decimal" data-t="num"'} data-edit="${a.coll}" data-id="${a.id}" data-f="${f}" value="${esc(v ?? '')}" placeholder="${ph}"></label>`;
   };
@@ -760,14 +780,16 @@ function vAccounts() {
   const card = a => `<div class="panel acard">
     <div class="ah"><span class="tile ${a.T.tile}">${ic(a.T.i)}</span>
       <span class="pt">${a.builtin ? `<b>${esc(a.name)}</b>` : `<input class="aname" data-edit="accounts" data-id="${a.id}" data-f="name" value="${esc(a.name)}" aria-label="Account name">`}
-        ${a.builtin ? `<span>${esc(a.type)}</span>` : `<select class="atype" data-edit="accounts" data-id="${a.id}" data-f="type" aria-label="Account type">${Object.keys(ACCT_TYPES).map(k => `<option ${k === a.type ? 'selected' : ''}>${k}</option>`).join('')}</select>`}</span>
+        ${a.builtin ? `<span class="tchip ${a.T.tile}">${esc(a.type)}</span>` : `<label class="tchip ${a.T.tile}">Type <select data-edit="accounts" data-id="${a.id}" data-f="type" aria-label="Account type">${Object.keys(ACCT_TYPES).map(k => `<option ${k === a.type ? 'selected' : ''}>${k}</option>`).join('')}</select></label>`}</span>
       <span class="abig ${a.T.credit ? '' : (a.balance || 0) < 0 ? 'neg' : ''}">${a.balance == null ? '<span class="muted">not set</span>' : money(a.balance)}<small>${a.T.credit ? (a.balFromPlans ? 'owed, from plans' : 'owed') : 'balance'}</small></span>
       ${a.builtin ? '' : `<button class="link" data-act="del" data-coll="accounts" data-id="${a.id}" aria-label="Delete account">${ic('x')}</button>`}</div>
     ${a.util != null ? `<div class="stack"><i data-w="${a.util * 100}" class="${utilTone(a.util)}"></i></div>
       <p class="small"><b>${money(a.available)}</b> available of ${money(a.limit)} · <span class="${{over: 'neg', near: 'warn'}[utilTone(a.util)] || 'pos'}">${Math.round(a.util * 100)}% used</span></p>` : ''}
     <div class="form aform">${a.T.fields.map(([k, l, kind]) => field(a, k, l, kind)).join('')}</div>
     <p class="small due">${dueLine(a)}</p>
-    ${a.plans.length ? `<table class="small"><tr><th>Plan</th><th class="num">Monthly</th><th class="num">Balance</th></tr>${a.plans.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${money(p.monthly)}</td><td class="num">${p.balance == null ? '<span class="muted">needed</span>' : money(p.balance)}</td></tr>`).join('')}</table>` : ''}
+    ${(() => { const pc = promoCheck(a.promoEndDate, a.balance, a.monthly); return pc ? `<p class="small promo p-${pc.tone}">${ic('alert')} <span>${promoText(pc, a.balance)}</span></p>` : ''; })()}
+    ${a.plans.length ? `<div class="scroll"><table class="small"><tr><th>Plan</th><th class="num">Monthly</th><th class="num">Balance</th><th>0% ends</th></tr>${a.plans.map(p => { const pc = promoCheck(p.promoEndDate, p.balance, p.monthly);
+      return `<tr><td>${esc(p.name)}</td><td class="num">${money(p.monthly)}</td><td class="num">${p.balance == null ? '<span class="muted">needed</span>' : money(p.balance)}</td><td>${pc ? `<span class="chip ${{red: 'bad', amber: 'warn', green: 'ok'}[pc.tone]}">${esc(fmtShort(pc.end))}</span>` : '<span class="muted">none</span>'}</td></tr>${pc && (pc.short || pc.days < 0) ? `<tr><td colspan="4" class="muted">${promoText(pc, p.balance)}</td></tr>` : ''}`; }).join('')}</table></div>` : ''}
   </div>`;
   return `<h1>Accounts</h1>
   <p class="muted small">Figures you type in, stored only in your encrypted vault. Never enter account, card or agreement numbers.</p>
@@ -781,7 +803,7 @@ function vAccounts() {
     <label>Type<select name="type">${Object.keys(ACCT_TYPES).map(k => `<option>${k}</option>`).join('')}</select></label><button class="primary">Add</button></form></details>
   <details class="panel"><summary>How payments are worked out</summary><p class="small">Available credit is what you can still spend. It doesn't set what you owe this month.
     A credit card asks for the statement balance by the due date. Pay that in full and there's no interest, or pay at least the minimum.
-    Retail credit like store finance plans and loans take the agreed monthly instalments, so the payment is the total of the plans.
+    Retail credit, BNPL and loans take the agreed monthly instalments, so the payment is the total of the plans. Where a 0% offer ends, the app checks whether those instalments clear the balance by then and shows what would be left to pay in full.
     Credit used over 30% is shown amber and over 75% red, the bands lenders tend to look at.</p></details>`;
 }
 
@@ -882,8 +904,12 @@ function alertsList() {
   b.top.filter(r => r.so - r.c.budget > b.tol).slice(0, 3).forEach(r => out.push({tone: 'red', i: 'budget', h: `${r.c.name} over budget`, p: `${money(r.so)} of ${money(r.c.budget)} so far.`, go: 'data-tab="home"', b: 'View'}));
   allAccounts().forEach(a => {
     if (a.dueFull && a.dueDate && daysBetween(a.dueDate, t) <= 5) out.push({tone: 'amber', i: 'payments', h: `${a.name} payment due ${fmtDay(a.dueDate)}`, p: `${money(a.dueFull)}${a.type === 'Credit card' && a.minPayment != null ? `, minimum ${money(a.minPayment)}` : ''}.`, go: 'data-tab="accounts"', b: 'View'});
+    const pc = promoCheck(a.promoEndDate, a.balance, a.monthly);
+    if (pc && (a.balance == null || a.balance > 0) && pc.days <= 60) out.push({tone: pc.tone === 'green' ? 'amber' : pc.tone, i: 'alert', h: pc.days < 0 ? `${a.name}: 0% has ended` : `${a.name}: 0% ends in ${pc.days} days`, p: pc.short ? `${money(pc.short)} to clear by ${fmtDay(pc.end)}.` : `Ends ${fmtDay(a.promoEndDate)}.`, go: 'data-tab="accounts"', b: 'View'});
     if (a.util != null && a.util >= 0.9) out.push({tone: 'red', i: 'card', h: `${a.name} is ${Math.round(a.util * 100)}% used`, p: `${money(a.available)} of ${money(a.limit)} left.`, go: 'data-tab="accounts"', b: 'View'});
   });
+  D().debts.forEach(d => { const pc = promoCheck(d.promoEndDate, d.balance, d.monthly);
+    if (pc && (d.balance == null || d.balance > 0) && pc.days <= 60) out.push({tone: pc.days <= 30 ? 'red' : 'amber', i: 'alert', h: pc.days < 0 ? `${d.name}: 0% has ended` : `${d.name}: 0% ends in ${pc.days} days`, p: pc.short ? `${money(pc.short)} to clear by ${fmtDay(pc.end)}.` : `Pay in full by ${fmtDay(pc.end)}.`, go: d.account ? 'data-tab="accounts"' : 'data-tab="debts"', b: 'View'}); });
   const uncat = D().transactions.filter(t => t.category === 'Uncategorised').length;
   if (uncat) out.push({tone: 'blue', i: 'tag', h: `${uncat} line${uncat === 1 ? '' : 's'} to categorise`, p: 'From your imported statements.', go: 'data-tab="tx"', b: 'Sort'});
   const age = exportAge();
@@ -900,7 +926,7 @@ function vPop(k, alerts) {
     ${item('orange', 'file', 'Import a statement', 'Barclays or Amex PDF', 'data-sub="import"')}
     ${item('slate', 'payments', 'Add a scheduled bill', 'Goes into the payment calendar', 'data-sub="payments"')}
     ${item('violet', 'tag', 'Add a category', 'With a monthly budget', 'data-tab="budget"')}
-    ${item('blue', 'wallet', 'Add an account', 'Current, savings, card, store credit or loan', 'data-tab="accounts"')}`;
+    ${item('blue', 'wallet', 'Add an account', 'Current, savings, card, store credit, BNPL or loan', 'data-tab="accounts"')}`;
   else if (k === 'bal') { const x = safeToSpend();
     inner = `<div class="ph">Update balances</div>
     <form id="popBal" class="pform" autocomplete="off">
@@ -1084,15 +1110,16 @@ function vDebts() {
   for (let i = 0; i < horizon; i++) proj.push(rows.reduce((a, r) => a + (r.d.balance && r.d.monthly ? Math.max(0, r.d.balance - r.d.monthly * (i + 1)) : (r.d.balance || 0)), 0));
   const max = Math.max(...proj, 1);
   return `<h1>Debts and finance plans</h1><p class="muted small">Balances you key in. Projection assumes 0% interest and the monthly amount shown. Never enter agreement or account numbers here.</p>
-  <div class="panel scroll"><table><tr><th>Debt</th><th>Paid from</th><th>Account</th><th class="num">Monthly</th><th class="num">Due day</th><th class="num">Balance</th><th class="num">Left</th><th>Final</th><th></th></tr>
+  <div class="panel scroll"><table><tr><th>Debt</th><th>Paid from</th><th>Account</th><th class="num">Monthly</th><th class="num">Due day</th><th class="num">Balance</th><th>0% ends</th><th class="num">Left</th><th>Final</th><th></th></tr>
   ${rows.map(({d, left, last}) => `<tr><td><input data-edit="debts" data-id="${d.id}" data-f="name" value="${esc(d.name)}">${d.note ? `<div class="muted small">${esc(d.note)}</div>` : ''}</td>
     <td><input data-edit="debts" data-id="${d.id}" data-f="lender" value="${esc(d.lender)}"></td>
     <td><select data-edit="debts" data-id="${d.id}" data-f="account" aria-label="Account"><option value="">None</option>${(D().accounts || []).map(a => `<option value="${a.id}" ${d.account === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></td>
     <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="monthly" data-t="num" value="${d.monthly ?? ''}" inputmode="decimal"></td>
     <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="dueDay" data-t="num" value="${d.dueDay ?? ''}" inputmode="numeric"></td>
     <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="balance" data-t="num" value="${d.balance ?? ''}" placeholder="needed" inputmode="decimal"></td>
+    <td><input type="date" data-edit="debts" data-id="${d.id}" data-f="promoEndDate" value="${esc(d.promoEndDate || '')}" aria-label="0% ends"></td>
     <td class="num">${left ?? ''}</td><td>${last ? esc(monthLabel(last)) : ''}</td><td><button class="link" data-act="del" data-coll="debts" data-id="${d.id}" aria-label="Delete">✕</button></td></tr>`).join('')}
-  <tr><th colspan="5">Total</th><th class="num">${money(rows.reduce((a, r) => a + (r.d.balance || 0), 0))}</th><th colspan="3"></th></tr></table>
+  <tr><th colspan="5">Total</th><th class="num">${money(rows.reduce((a, r) => a + (r.d.balance || 0), 0))}</th><th colspan="4"></th></tr></table>
   <button data-act="add" data-coll="debts">Add debt</button></div>
   <h2>Projected total balance</h2><div class="panel"><table>${proj.map((v, i) => `<tr><td class="small">${esc(monthLabel(addMonths(m, i)))}</td><td class="num">${money(v)}</td><td width="60%"><div class="bar"><i data-w="${v / max * 100}"></i></div></td></tr>`).join('')}</table></div>`;
 }

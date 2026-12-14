@@ -109,3 +109,16 @@ tr.salary td { background: color-mix(in srgb, var(--ok) 8%, transparent); }
 button.wide { width: 100%; padding: 12px; font-size: 1.05rem; }
 .step.done { opacity: .75; } .step h2 { margin-top: 0; }
 @media (min-width: 800px) { .fab { bottom: 28px; right: 28px; } }
+.bar > i.near { background: var(--warn); }
+.row.between { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.stack { position: relative; display: flex; height: 12px; background: var(--chip); border-radius: 6px; overflow: hidden; margin: 10px 0 6px; }
+.stack > i { display: block; height: 100%; width: 0; background: var(--accent); }
+.stack > i.over { background: var(--bad); }
+.stack > i.unl { background: var(--muted); opacity: .55; }
+.stack > s { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; text-decoration: none; }
+.stack > s.pace { background: var(--ink); }
+.stack > s.limit { background: var(--panel); width: 3px; }
+.legend .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 10px; vertical-align: -1px; }
+.legend .key:first-child { margin-left: 0; }
+.k-log { background: var(--accent); } .k-unl { background: var(--muted); opacity: .55; } .k-pace { background: var(--ink); width: 2px !important; }
+.topcats td { padding: 4px 6px 4px 0; }

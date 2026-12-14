@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid'];
@@ -352,6 +352,54 @@ function isPaid(pid) { return !!paidRec(pid)?.paid; }
 // What actually went out for a ticked payment: the amount you keyed in, else the forecast.
 function paidAmount(p) { const r = paidRec(p.id); return r?.actual ?? p.amount; }
 function monthLog() { const m = settings().month; return D().log.filter(r => (r.date || '').startsWith(m)); }
+// Month to date by category: ticked scheduled payments (actual if keyed) plus logged one-off spends.
+function mtdByCategory(ms = monthSummary()) {
+  const by = {};
+  ms.due.filter(p => isPaid(p.id)).forEach(p => by[p.category] = (by[p.category] || 0) + paidAmount(p));
+  monthLog().forEach(l => by[l.category] = (by[l.category] || 0) + l.amount);
+  return by;
+}
+const budgetCats = () => D().categories.filter(c => !['Income', 'Excluded'].includes(c.group) && c.status !== 'Complete');
+// Budget position for Home. Pace = scheduled bills due by today at forecast, plus the unscheduled budget pro rata.
+function budgetPosition() {
+  const s = settings(), ms = monthSummary(), by = mtdByCategory(ms), cats = budgetCats();
+  const names = new Set(cats.map(c => c.name));
+  const budget = cats.reduce((a, c) => a + (c.budget || 0), 0);
+  const logged = Object.entries(by).filter(([k]) => names.has(k)).reduce((a, [, v]) => a + v, 0);
+  const unlogged = Math.max(0, ms.unloggedB) + Math.max(0, ms.unloggedA);
+  const [y, mo] = s.month.split('-').map(Number), dim = new Date(y, mo, 0).getDate(), t = todayStr();
+  const inMonth = t.slice(0, 7) === s.month, day = inMonth ? +t.slice(8) : (t.slice(0, 7) > s.month ? dim : 0);
+  const sched = ms.due.filter(p => names.has(p.category));
+  const schedAll = sched.reduce((a, p) => a + p.amount, 0);
+  const schedDue = sched.filter(p => typeof p.day === 'number' ? p.day <= day : day > 0).reduce((a, p) => a + (typeof p.day === 'number' ? p.amount : p.amount * day / dim), 0);
+  const pace = Math.min(budget, schedDue + Math.max(0, budget - schedAll) * day / dim);
+  // Scheduled bills that land on budget are noise here: show them only when they run over by more than the tolerance.
+  const tol = s.tolerance ?? 1, schedCats = new Set(sched.map(p => p.category));
+  const top = cats.filter(c => c.budget > 0 && by[c.name] > 0 && (!schedCats.has(c.name) || by[c.name] - c.budget > tol)).map(c => ({c, so: by[c.name], pct: by[c.name] / c.budget}))
+    .sort((a, b) => b.pct - a.pct).slice(0, 5);
+  return {tol, budget, logged, unlogged, total: logged + unlogged, pace, day, dim, inMonth, top, stale: !s.balancesAsAt || daysBetween(s.balancesAsAt, t) > 2 || ms.unloggedB < -1 || ms.unloggedA < -1};
+}
+function vHomeBudget() {
+  const b = budgetPosition();
+  if (!b.budget) return '';
+  const scale = Math.max(b.budget, b.total) || 1, over = b.total > b.budget, ahead = b.total - b.pace;
+  const tone = r => r.so - r.c.budget > b.tol ? 'over' : r.pct >= 0.9 ? 'near' : '';
+  const verdict = over ? `<b class="neg">${money(b.total - b.budget)} over</b> your monthly budget.`
+    : b.inMonth && b.stale ? 'Update your balances to see if you are on track.'
+    : b.inMonth && Math.abs(ahead) >= 25 ? (ahead > 0 ? `<b class="warn">${money(ahead)} ahead</b> of where you'd expect by day ${b.day}.` : `<b class="pos">${money(-ahead)} under</b> where you'd expect by day ${b.day}.`)
+    : b.inMonth ? `On track for day ${b.day} of ${b.dim}.` : '';
+  return `<h2>Budget this month</h2>
+  <div class="panel">
+    <div class="row between"><span><b>${money(b.total)}</b> <span class="muted">of ${money(b.budget)}</span></span><span class="small">${verdict}</span></div>
+    <div class="stack" role="img" aria-label="${esc(`${money(b.logged)} logged, ${money(b.unlogged)} unlogged, of ${money(b.budget)} budget`)}">
+      <i data-w="${b.logged / scale * 100}" class="${over ? 'over' : ''}"></i><i data-w="${b.unlogged / scale * 100}" class="unl"></i>
+      ${over ? `<s data-l="${b.budget / scale * 100}" class="limit"></s>` : ''}${b.inMonth ? `<s data-l="${b.pace / scale * 100}" class="pace"></s>` : ''}</div>
+    <p class="small muted legend"><span class="key k-log"></span>Logged ${money(b.logged)} <span class="key k-unl"></span>Unlogged ${money(b.unlogged)}${b.inMonth ? ' <span class="key k-pace"></span>Expected by today ' + money(b.pace) : ''}</p>
+    ${b.stale ? `<p class="small warn">Unlogged spend comes from your balances, which look out of date (more than 2 days old, or lower than what you've ticked and logged). Update them for a true picture.</p>` : ''}
+    ${b.top.length ? `<table class="small topcats">${b.top.map(r => `<tr><td>${esc(r.c.name)}</td><td class="num ${{over: 'neg', near: 'warn'}[tone(r)] || ''}">${money(r.so)} / ${money(r.c.budget)}</td><td width="40%"><div class="bar"><i data-w="${r.pct * 100}" class="${tone(r)}"></i></div></td></tr>`).join('')}</table>` : '<p class="small muted">No day-to-day spending logged yet, and no bills over their budget.</p>'}
+    <p class="small muted">Unlogged spend isn't split by category until the statement is in, so category bars can read low mid-month. <button class="link" data-tab="log">All categories</button></p>
+  </div>`;
+}
 function monthSummary() {
   const s = settings(), due = dueThisMonth();
   const paidList = due.filter(p => isPaid(p.id)), paid = paidList.reduce((a, p) => a + paidAmount(p), 0);
@@ -640,7 +688,8 @@ function render() {
     <div class="wrap"><header class="top"><div>${statusChip}</div><button class="link" data-act="lock" title="Lock now">Lock</button></header>${body}</div>
     ${view !== 'add' && D().categories.length ? '<button class="fab" data-tab="add" aria-label="Add a spend">+</button>' : ''}`;
   if (view === 'add') { const f = $('#quickForm'); if (f && !pendingAdd?.amount) f.amount.focus(); pendingAdd = null; }
-  document.querySelectorAll('.bar > i[data-w]').forEach(i => i.style.width = Math.min(100, Math.max(0, +i.dataset.w)) + '%');
+  document.querySelectorAll('.bar > i[data-w], .stack > i[data-w]').forEach(i => i.style.width = Math.min(100, Math.max(0, +i.dataset.w)) + '%');
+  document.querySelectorAll('.stack > s[data-l]').forEach(i => i.style.left = Math.min(100, Math.max(0, +i.dataset.l)) + '%');
 }
 
 function kpi(label, value, cls = '') { return `<div class="kpi"><div class="label">${esc(label)}</div><div class="value ${cls}">${esc(value)}</div></div>`; }
@@ -670,6 +719,7 @@ function vHome() {
   <div class="grid">${kpi('Barclays balance', money(s.barclaysBalance))}${kpi('Still to go out', money(ms.outstanding))}
     ${kpi('Month end, after bills and salary', money(ms.monthEnd), ms.monthEnd < 0 ? 'neg' : 'pos')}${kpi('Amex balance', money(s.amexBalance))}
     ${kpi('Unlogged spend (Barclays)', money(ms.unloggedB), Math.abs(ms.unloggedB) > 1 ? 'warn' : '')}${kpi('Unlogged spend (Amex)', money(ms.unloggedA), Math.abs(ms.unloggedA) > 1 ? 'warn' : '')}</div>
+  ${vHomeBudget()}
   <h2>Due this month</h2>
   <div class="panel scroll"><table class="due"><tr><th>Day</th><th>Item</th><th class="num">Forecast</th><th>Paid</th><th class="num">Actual</th></tr>
   ${(() => { const pd = +paydayIn(s.month).slice(8); let done = false; const rows = ms.due.map(p => { const row = dueRow(p); if (!done && typeof p.day === 'number' && p.day > pd) { done = true; return salaryRow() + row; } return row; }); return rows.join('') + (done ? '' : salaryRow()); })()}
@@ -683,8 +733,7 @@ function vHome() {
 function vLog() {
   const s = settings(), ms = monthSummary(), log = monthLog().sort((a, b) => a.date.localeCompare(b.date));
   const cats = D().categories.filter(c => c.group !== 'Income').map(c => c.name);
-  const due = ms.due; const paidCat = {}; due.filter(p => isPaid(p.id)).forEach(p => paidCat[p.category] = (paidCat[p.category] || 0) + paidAmount(p));
-  const logCat = {}; log.forEach(l => logCat[l.category] = (logCat[l.category] || 0) + l.amount);
+  const mtd = mtdByCategory(ms);
   return `<h1>This month</h1><p class="muted small">Log one-off spends over ${money(s.threshold)}. Scheduled payments are ticked on Home. Smaller spends are picked up from the statement.</p>
   <div class="panel"><form id="logForm" class="form" autocomplete="off">
     <label>Date<input type="date" name="date" value="${todayStr()}" required></label>
@@ -705,9 +754,9 @@ function vLog() {
     <p class="muted small">Unlogged spend is money gone that neither a ticked payment nor your log explains. A negative figure usually means the balance above has not been updated since you logged or ticked something.</p></div>
   <h2>Month to date by category</h2>
   <div class="panel scroll"><table><tr><th>Category</th><th class="num">Budget</th><th class="num">So far</th><th class="num">Left</th><th></th></tr>
-  ${D().categories.filter(c => !['Income', 'Excluded'].includes(c.group) && (c.budget || paidCat[c.name] || logCat[c.name])).map(c => {
-    const so = (paidCat[c.name] || 0) + (logCat[c.name] || 0), left = (c.budget || 0) - so;
-    return `<tr><td>${esc(c.name)}</td><td class="num">${money(c.budget)}</td><td class="num">${money(so)}</td><td class="num ${left < 0 ? 'neg' : ''}">${money(left)}</td><td><div class="bar"><i data-w="${c.budget ? so / c.budget * 100 : 0}" class="${left < 0 ? 'over' : ''}"></i></div></td></tr>`;
+  ${D().categories.filter(c => !['Income', 'Excluded'].includes(c.group) && (c.budget || mtd[c.name])).map(c => {
+    const so = mtd[c.name] || 0, left = (c.budget || 0) - so;
+    return `<tr><td>${esc(c.name)}</td><td class="num">${money(c.budget)}</td><td class="num">${money(so)}</td><td class="num ${left < 0 ? 'neg' : ''}">${money(left)}</td><td><div class="bar"><i data-w="${c.budget ? so / c.budget * 100 : 0}" class="${left < 0 ? 'over' : c.budget && so / c.budget >= 0.9 ? 'near' : ''}"></i></div></td></tr>`;
   }).join('')}</table></div>`;
 }
 

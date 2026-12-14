@@ -12,10 +12,10 @@
  */
 'use strict';
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
-const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid'];
+const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid', 'accounts'];
 const GROUPS = ['Income', 'Fixed', 'Variable essentials', 'Discretionary', 'Debt & BNPL', 'Sinking funds', 'Savings & investing', 'Excluded'];
 const ACCOUNTS = ['Barclays', 'Amex'];
 
@@ -678,6 +678,113 @@ function closeTodo() {
 }
 
 /* ---------- rendering ---------- */
+/* ---------- accounts by type (v2.1) ----------
+ * Barclays and Amex are built in and keep their figures on the settings record, as before.
+ * Other accounts live in the optional 'accounts' collection. Debts can point at one with `account`.
+ * For credit, the payment due comes from the statement (cards) or the plan instalments (retail credit, loans),
+ * never from the available credit. */
+const ACCT_TYPES = {
+  'Current account': {tile: 's-blue', i: 'card', credit: false, fields: [['balance', 'Balance']]},
+  'Savings': {tile: 's-green', i: 'sinking', credit: false, fields: [['balance', 'Balance'], ['rate', 'Interest rate (AER %)']]},
+  'Credit card': {tile: 's-ink', i: 'card', credit: true, revolving: true, fields: [['balance', 'Balance owed'], ['limit', 'Credit limit'], ['statementBalance', 'Statement balance'], ['minPayment', 'Minimum payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)']]},
+  'Retail credit': {tile: 's-orange', i: 'tag', credit: true, revolving: true, fields: [['balance', 'Balance owed'], ['limit', 'Credit limit'], ['minPayment', 'Monthly payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)']]},
+  'Loan': {tile: 's-violet', i: 'debts', credit: true, fields: [['balance', 'Balance owed'], ['minPayment', 'Monthly payment'], ['dueDay', 'Payment due day'], ['rate', 'Interest rate (APR %)'], ['endMonth', 'Final payment (YYYY-MM)', 'text']]},
+};
+const BUILTIN_FIELDS = {Barclays: {balance: 'barclaysBalance'},
+  Amex: {balance: 'amexBalance', limit: 'amexLimit', statementBalance: 'amexStatement', minPayment: 'amexMin', dueDay: 'amexDueDay', rate: 'amexRate'}};
+function nextDue(day) {
+  if (!day) return null;
+  const t = new Date(todayStr() + 'T12:00'); let y = t.getFullYear(), m = t.getMonth();
+  const at = (yy, mm) => new Date(yy, mm, Math.min(day, new Date(yy, mm + 1, 0).getDate()), 12);
+  let d = at(y, m); if (d < t) d = at(y, m + 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function allAccounts() {
+  const s = settings(), out = [];
+  const mk = (base, src, fmap) => {
+    const a = {...base}; Object.entries(fmap).forEach(([k, f]) => a[k] = src[f] ?? null);
+    const T = ACCT_TYPES[a.type] || ACCT_TYPES['Current account'], plans = D().debts.filter(d => d.account && d.account === a.id);
+    const planBal = plans.some(p => p.balance != null) ? plans.reduce((x, p) => x + (p.balance || 0), 0) : null;
+    const planPay = plans.some(p => p.monthly) ? plans.reduce((x, p) => x + (p.monthly || 0), 0) : null;
+    const balance = a.balance ?? (T.credit ? planBal : null), monthly = a.minPayment ?? planPay;
+    const available = T.revolving && a.limit ? a.limit - (balance || 0) : null, util = T.revolving && a.limit ? (balance || 0) / a.limit : null;
+    const dueDate = nextDue(a.dueDay ?? plans.find(p => p.dueDay)?.dueDay);
+    const dueFull = a.type === 'Credit card' ? a.statementBalance : (T.credit ? monthly : null);
+    return {...a, T, plans, balance, balFromPlans: a.balance == null && planBal != null, monthly, payFromPlans: a.minPayment == null && planPay != null, available, util, dueDate, dueFull, fmap};
+  };
+  out.push(mk({id: 'settings', builtin: true, name: 'Barclays', type: 'Current account', coll: 'settings'}, s, BUILTIN_FIELDS.Barclays));
+  out.push(mk({id: 'settings', builtin: true, name: 'Amex', type: 'Credit card', coll: 'settings'}, s, BUILTIN_FIELDS.Amex));
+  (D().accounts || []).forEach(r => { const f = {}; ['balance', 'limit', 'statementBalance', 'minPayment', 'dueDay', 'rate', 'endMonth'].forEach(k => f[k] = k);
+    out.push(mk({id: r.id, name: r.name || 'Account', type: r.type || 'Current account', note: r.note, coll: 'accounts'}, r, f)); });
+  return out;
+}
+function accountTotals(list = allAccounts()) {
+  const cash = list.filter(a => !a.T.credit).reduce((x, a) => x + (a.balance || 0), 0);
+  const owed = list.filter(a => a.T.credit).reduce((x, a) => x + (a.balance || 0), 0);
+  const rev = list.filter(a => a.T.revolving && a.limit);
+  const limit = rev.reduce((x, a) => x + a.limit, 0), used = rev.reduce((x, a) => x + (a.balance || 0), 0);
+  const in30 = d => d && daysBetween(d, todayStr()) <= 30;
+  const due = list.filter(a => a.dueFull && in30(a.dueDate)).reduce((x, a) => x + a.dueFull, 0);
+  return {cash, owed, limit, used, available: limit - used, util: limit ? used / limit : null, due};
+}
+const utilTone = u => u == null ? '' : u >= 0.75 ? 'over' : u >= 0.3 ? 'near' : '';
+function acctSummary(a) {
+  if (!a.T.credit) return money(a.balance);
+  if (a.available != null) return `${money(a.available)} left`;
+  return a.balance != null ? `${money(a.balance)} owed` : '';
+}
+function lenderSuggestions() {
+  const names = new Set(allAccounts().map(a => a.name.toLowerCase())), by = {};
+  D().debts.filter(d => !d.account && d.lender).forEach(d => {
+    const l = d.lender.replace(/\s*\(.*?\)\s*/g, ' ').trim(); if (!l || /^not\b/i.test(l) || names.has(l.toLowerCase())) return;
+    (by[l] ||= []).push(d);
+  });
+  return Object.entries(by);
+}
+function vAccounts() {
+  const list = allAccounts(), t = accountTotals(list), sug = lenderSuggestions();
+  const field = (a, k, label, kind) => {
+    const f = a.fmap[k], v = a.builtin ? settings()[f] : (D().accounts.find(r => r.id === a.id) || {})[k];
+    const ph = k === 'balance' && a.T.credit && a.plans.length ? 'from plans' : k === 'minPayment' && a.plans.length ? 'from plans' : '';
+    return `<label>${esc(label)}<input ${kind === 'text' ? '' : 'class="n" inputmode="decimal" data-t="num"'} data-edit="${a.coll}" data-id="${a.id}" data-f="${f}" value="${esc(v ?? '')}" placeholder="${ph}"></label>`;
+  };
+  const dueLine = a => {
+    if (a.type === 'Credit card') return a.statementBalance != null && a.dueDate
+      ? `Pay <b>${money(a.statementBalance)}</b> by <b>${esc(fmtDay(a.dueDate))}</b> to avoid interest${a.minPayment != null ? `. The minimum is ${money(a.minPayment)}` : ''}.`
+      : 'Add the statement balance and due day from your latest statement to see what is due.';
+    if (a.T.credit) return a.monthly != null ? `<b>${money(a.monthly)}</b> due${a.dueDate ? ` by <b>${esc(fmtDay(a.dueDate))}</b>` : ''}${a.payFromPlans ? `, the total of ${a.plans.length} plan${a.plans.length === 1 ? '' : 's'}` : ''}.`
+      : 'Add the monthly payment, or link its plans on the Debts page.';
+    if (a.type === 'Savings' && a.rate && a.balance) return `About ${money(a.balance * a.rate / 100)} a year in interest at ${a.rate}% AER.`;
+    return a.builtin ? `As at ${esc(settings().balancesAsAt ? fmtDay(settings().balancesAsAt) : 'never')}.` : '';
+  };
+  const card = a => `<div class="panel acard">
+    <div class="ah"><span class="tile ${a.T.tile}">${ic(a.T.i)}</span>
+      <span class="pt">${a.builtin ? `<b>${esc(a.name)}</b>` : `<input class="aname" data-edit="accounts" data-id="${a.id}" data-f="name" value="${esc(a.name)}" aria-label="Account name">`}
+        ${a.builtin ? `<span>${esc(a.type)}</span>` : `<select class="atype" data-edit="accounts" data-id="${a.id}" data-f="type" aria-label="Account type">${Object.keys(ACCT_TYPES).map(k => `<option ${k === a.type ? 'selected' : ''}>${k}</option>`).join('')}</select>`}</span>
+      <span class="abig ${a.T.credit ? '' : (a.balance || 0) < 0 ? 'neg' : ''}">${a.balance == null ? '<span class="muted">not set</span>' : money(a.balance)}<small>${a.T.credit ? (a.balFromPlans ? 'owed, from plans' : 'owed') : 'balance'}</small></span>
+      ${a.builtin ? '' : `<button class="link" data-act="del" data-coll="accounts" data-id="${a.id}" aria-label="Delete account">${ic('x')}</button>`}</div>
+    ${a.util != null ? `<div class="stack"><i data-w="${a.util * 100}" class="${utilTone(a.util)}"></i></div>
+      <p class="small"><b>${money(a.available)}</b> available of ${money(a.limit)} · <span class="${{over: 'neg', near: 'warn'}[utilTone(a.util)] || 'pos'}">${Math.round(a.util * 100)}% used</span></p>` : ''}
+    <div class="form aform">${a.T.fields.map(([k, l, kind]) => field(a, k, l, kind)).join('')}</div>
+    <p class="small due">${dueLine(a)}</p>
+    ${a.plans.length ? `<table class="small"><tr><th>Plan</th><th class="num">Monthly</th><th class="num">Balance</th></tr>${a.plans.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${money(p.monthly)}</td><td class="num">${p.balance == null ? '<span class="muted">needed</span>' : money(p.balance)}</td></tr>`).join('')}</table>` : ''}
+  </div>`;
+  return `<h1>Accounts</h1>
+  <p class="muted small">Figures you type in, stored only in your encrypted vault. Never enter account, card or agreement numbers.</p>
+  <div class="grid">${kpi('Cash (current + savings)', money(t.cash))}${kpi('Owed on credit', money(t.owed))}${t.limit ? kpi('Available credit', money(t.available)) : ''}
+    ${t.util != null ? kpi('Credit used', Math.round(t.util * 100) + '%', {over: 'neg', near: 'warn'}[utilTone(t.util)] || 'pos') : ''}${kpi('Payments due in 30 days', money(t.due))}</div>
+  ${sug.length ? `<div class="panel"><p class="small">These lenders are on your Debts page but have no account yet. Add one to see its limit and plans together.</p>
+    <div class="chips">${sug.map(([l, ds]) => `<button class="chip-btn" data-act="acctFromLender" data-lender="${esc(l)}">${ic('plus')} ${esc(l)} <span class="muted">${ds.length} plan${ds.length === 1 ? '' : 's'}</span></button>`).join('')}</div></div>` : ''}
+  <div class="acards">${list.map(card).join('')}</div>
+  <details class="panel"><summary>Add an account</summary><form id="acctForm" class="form" autocomplete="off">
+    <label>Name<input name="name" required maxlength="40" placeholder="e.g. Easy saver"></label>
+    <label>Type<select name="type">${Object.keys(ACCT_TYPES).map(k => `<option>${k}</option>`).join('')}</select></label><button class="primary">Add</button></form></details>
+  <details class="panel"><summary>How payments are worked out</summary><p class="small">Available credit is what you can still spend. It doesn't set what you owe this month.
+    A credit card asks for the statement balance by the due date. Pay that in full and there's no interest, or pay at least the minimum.
+    Retail credit like store finance plans and loans take the agreed monthly instalments, so the payment is the total of the plans.
+    Credit used over 30% is shown amber and over 75% red, the bands lenders tend to look at.</p></details>`;
+}
+
 /* ---------- v2 shell: glass sidebar, quick-action rail, pop-overs, phone dock ---------- */
 const ICON = {
   spark: '<path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"/>',
@@ -721,9 +828,9 @@ function navModel() {
   return [
     {items: [{k: 'home', tab: 'home', l: 'Home', i: 'home', dot: x.overdue.length > 0}, {k: 'log', tab: 'log', l: 'This month', i: 'month', n: monthLog().length || ''}]},
     {h: 'Money', items: [{k: 'tx', tab: 'tx', l: 'Transactions', i: 'tx', n: uncat || ''}, {k: 'budget', tab: 'budget', l: 'Budget', i: 'budget'}, {k: 'debts', tab: 'debts', l: 'Debts', i: 'debts'}]},
-    {h: 'Accounts', accounts: [
-      {tile: 's-blue', i: 'card', l: 'Barclays', v: money(s.barclaysBalance), attr: 'data-pop="bal"', dot: ms.unloggedB > 1},
-      {tile: 's-ink', i: 'card', l: 'Amex', v: money(s.amexBalance), attr: 'data-pop="bal"', dot: ms.unloggedA > 1},
+    {h: 'Accounts', items: [{k: 'accounts', tab: 'accounts', l: 'All accounts', i: 'wallet'}], accounts: [
+      ...allAccounts().map(a => ({tile: a.T.tile, i: a.T.i, l: a.name, v: acctSummary(a), attr: 'data-tab="accounts"',
+        dot: (a.name === 'Barclays' && a.builtin && ms.unloggedB > 1) || (a.name === 'Amex' && a.builtin && ms.unloggedA > 1) || (a.util != null && a.util >= 0.9)})),
       {tile: x.safe < 0 ? 's-red' : 's-green', i: 'wallet', l: 'Safe to spend', v: money(x.safe), attr: 'data-tab="home"'}]},
     {h: 'Planning', items: [{k: 'more:payments', sub: 'payments', l: 'Payment calendar', i: 'payments', n: unticked || ''}, {k: 'more:subs', sub: 'subs', l: 'Subscriptions', i: 'subs'},
       {k: 'more:sinking', sub: 'sinking', l: 'Sinking funds', i: 'sinking'}, {k: 'more:history', sub: 'history', l: 'History', i: 'history'}]},
@@ -740,7 +847,7 @@ function vSide(key, nAlerts) {
   const item = it => { const on = it.k === key; if (on) label = it.l;
     return `<button class="ni ${on ? 'on' : ''}" ${it.sub ? `data-sub="${it.sub}"` : `data-tab="${it.tab}"`} title="${esc(it.l)}"${on ? ' aria-current="page"' : ''}>${ic(it.i)}<span class="lbl">${esc(it.l)}</span>${it.n ? `<span class="cnt">${esc(it.n)}</span>` : ''}${it.dot ? '<i class="dot" aria-label="needs attention"></i>' : ''}</button>`; };
   const acct = a => `<button class="ni acct" ${a.attr} title="${esc(`${a.l} ${a.v}`)}"><span class="tile ${a.tile}">${ic(a.i)}</span><span class="lbl">${esc(a.l)}</span><span class="amt">${esc(a.v)}</span>${a.dot ? '<i class="dot" aria-label="unlogged spend"></i>' : ''}</button>`;
-  const secs = model.map(sec => `${sec.h ? `<div class="sh">${esc(sec.h)}</div>` : ''}${sec.accounts ? sec.accounts.map(acct).join('') : sec.items.map(item).join('')}`).join('');
+  const secs = model.map(sec => `${sec.h ? `<div class="sh">${esc(sec.h)}</div>` : ''}${(sec.items || []).map(item).join('')}${(sec.accounts || []).map(acct).join('')}`).join('');
   return `<aside class="side ${ui.collapsed ? 'mini' : ''} ${ui.drawer ? 'open' : ''}" aria-label="Main menu">
     <div class="nav">
       <div class="brand"><button class="logo" data-ui="${ui.collapsed ? 'collapse' : 'none'}" aria-label="${ui.collapsed ? 'Expand menu' : 'Budget'}" title="${ui.collapsed ? 'Expand (⌘B)' : 'Budget'}">${ic('spark')}</button><b>Budget</b>
@@ -773,6 +880,10 @@ function alertsList() {
   const unl = Math.max(0, ms.unloggedB) + Math.max(0, ms.unloggedA);
   if (!x.stale && unl > 1) out.push({tone: 'blue', i: 'pen', h: `${money(unl)} not logged`, p: 'Gone from your accounts but not in a category yet.', go: 'data-tab="log"', b: 'Log'});
   b.top.filter(r => r.so - r.c.budget > b.tol).slice(0, 3).forEach(r => out.push({tone: 'red', i: 'budget', h: `${r.c.name} over budget`, p: `${money(r.so)} of ${money(r.c.budget)} so far.`, go: 'data-tab="home"', b: 'View'}));
+  allAccounts().forEach(a => {
+    if (a.dueFull && a.dueDate && daysBetween(a.dueDate, t) <= 5) out.push({tone: 'amber', i: 'payments', h: `${a.name} payment due ${fmtDay(a.dueDate)}`, p: `${money(a.dueFull)}${a.type === 'Credit card' && a.minPayment != null ? `, minimum ${money(a.minPayment)}` : ''}.`, go: 'data-tab="accounts"', b: 'View'});
+    if (a.util != null && a.util >= 0.9) out.push({tone: 'red', i: 'card', h: `${a.name} is ${Math.round(a.util * 100)}% used`, p: `${money(a.available)} of ${money(a.limit)} left.`, go: 'data-tab="accounts"', b: 'View'});
+  });
   const uncat = D().transactions.filter(t => t.category === 'Uncategorised').length;
   if (uncat) out.push({tone: 'blue', i: 'tag', h: `${uncat} line${uncat === 1 ? '' : 's'} to categorise`, p: 'From your imported statements.', go: 'data-tab="tx"', b: 'Sort'});
   const age = exportAge();
@@ -788,7 +899,8 @@ function vPop(k, alerts) {
     ${item('blue', 'month', 'Log a one-off', 'On This month, with date and account', 'data-tab="log"')}
     ${item('orange', 'file', 'Import a statement', 'Barclays or Amex PDF', 'data-sub="import"')}
     ${item('slate', 'payments', 'Add a scheduled bill', 'Goes into the payment calendar', 'data-sub="payments"')}
-    ${item('violet', 'tag', 'Add a category', 'With a monthly budget', 'data-tab="budget"')}`;
+    ${item('violet', 'tag', 'Add a category', 'With a monthly budget', 'data-tab="budget"')}
+    ${item('blue', 'wallet', 'Add an account', 'Current, savings, card, store credit or loan', 'data-tab="accounts"')}`;
   else if (k === 'bal') { const x = safeToSpend();
     inner = `<div class="ph">Update balances</div>
     <form id="popBal" class="pform" autocomplete="off">
@@ -838,7 +950,7 @@ function render() {
   if (!session) return;
   const s = settings();
   const statusChip = s.month ? `<span class="chip ${s.status === 'Reconciled' ? 'ok' : 'warn'} status"><span class="cm">${esc(monthLabel(s.month))}: </span>${esc(s.status || 'Provisional')}</span>` : '';
-  const body = {home: vHome, add: vAdd, log: vLog, budget: vBudget, tx: vTx, debts: vDebts, more: vMore}[view]();
+  const body = {home: vHome, add: vAdd, log: vLog, budget: vBudget, tx: vTx, debts: vDebts, accounts: vAccounts, more: vMore}[view]();
   const ns = $('.navscroll'); if (ns) ui.navScroll = ns.scrollTop;
   if (!D().categories.length) {
     $('#root').innerHTML = `<div class="wrap solo"><header class="top"><div>${statusChip}</div><button class="link" data-act="lock">Lock</button></header>${body}</div>`;
@@ -972,14 +1084,15 @@ function vDebts() {
   for (let i = 0; i < horizon; i++) proj.push(rows.reduce((a, r) => a + (r.d.balance && r.d.monthly ? Math.max(0, r.d.balance - r.d.monthly * (i + 1)) : (r.d.balance || 0)), 0));
   const max = Math.max(...proj, 1);
   return `<h1>Debts and finance plans</h1><p class="muted small">Balances you key in. Projection assumes 0% interest and the monthly amount shown. Never enter agreement or account numbers here.</p>
-  <div class="panel scroll"><table><tr><th>Debt</th><th>Paid from</th><th class="num">Monthly</th><th class="num">Due day</th><th class="num">Balance</th><th class="num">Left</th><th>Final</th><th></th></tr>
+  <div class="panel scroll"><table><tr><th>Debt</th><th>Paid from</th><th>Account</th><th class="num">Monthly</th><th class="num">Due day</th><th class="num">Balance</th><th class="num">Left</th><th>Final</th><th></th></tr>
   ${rows.map(({d, left, last}) => `<tr><td><input data-edit="debts" data-id="${d.id}" data-f="name" value="${esc(d.name)}">${d.note ? `<div class="muted small">${esc(d.note)}</div>` : ''}</td>
     <td><input data-edit="debts" data-id="${d.id}" data-f="lender" value="${esc(d.lender)}"></td>
+    <td><select data-edit="debts" data-id="${d.id}" data-f="account" aria-label="Account"><option value="">None</option>${(D().accounts || []).map(a => `<option value="${a.id}" ${d.account === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></td>
     <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="monthly" data-t="num" value="${d.monthly ?? ''}" inputmode="decimal"></td>
     <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="dueDay" data-t="num" value="${d.dueDay ?? ''}" inputmode="numeric"></td>
     <td class="num"><input class="n" data-edit="debts" data-id="${d.id}" data-f="balance" data-t="num" value="${d.balance ?? ''}" placeholder="needed" inputmode="decimal"></td>
     <td class="num">${left ?? ''}</td><td>${last ? esc(monthLabel(last)) : ''}</td><td><button class="link" data-act="del" data-coll="debts" data-id="${d.id}" aria-label="Delete">✕</button></td></tr>`).join('')}
-  <tr><th colspan="4">Total</th><th class="num">${money(rows.reduce((a, r) => a + (r.d.balance || 0), 0))}</th><th colspan="3"></th></tr></table>
+  <tr><th colspan="5">Total</th><th class="num">${money(rows.reduce((a, r) => a + (r.d.balance || 0), 0))}</th><th colspan="3"></th></tr></table>
   <button data-act="add" data-coll="debts">Add debt</button></div>
   <h2>Projected total balance</h2><div class="panel"><table>${proj.map((v, i) => `<tr><td class="small">${esc(monthLabel(addMonths(m, i)))}</td><td class="num">${money(v)}</td><td width="60%"><div class="bar"><i data-w="${v / max * 100}"></i></div></td></tr>`).join('')}</table></div>`;
 }
@@ -1295,6 +1408,10 @@ document.addEventListener('click', async e => {
   else if (a === 'delLog') mutate(() => removeRecord('log', id), 'Removed.');
   else if (a === 'del') { if (confirm('Delete this row?')) mutate(() => removeRecord(t.dataset.coll, id), 'Deleted.'); }
   else if (a === 'add') mutate(d => d[t.dataset.coll].push({id: newId(), updatedAt: nowIso(), name: '', item: ''}));
+  else if (a === 'acctFromLender') {
+    const l = t.dataset.lender, ds = lenderSuggestions().find(([k]) => k === l)?.[1] || [], nid = newId();
+    mutate(d => { d.accounts.push({id: nid, updatedAt: nowIso(), name: l, type: 'Retail credit'}); ds.forEach(x => { const r = d.debts.find(y => y.id === x.id); if (r) { r.account = nid; touch(r); } }); }, `Added ${l} with ${ds.length} plan${ds.length === 1 ? '' : 's'}. Set its type and limit.`);
+  }
   else if (a === 'export') { await exportBackup(); render(); }
   else if (a === 'bioOn') {
     session.suspendLock = true;
@@ -1336,7 +1453,7 @@ document.addEventListener('change', e => {
   const el = e.target;
   if (el.dataset.edit) {
     const v = el.dataset.t === 'num' ? num(el.value) : el.value.trim();
-    return mutate(d => { const r = d[el.dataset.edit].find(x => x.id === el.dataset.id); if (r) { r[el.dataset.f] = v; touch(r); if (el.dataset.f === 'category' && el.dataset.edit === 'transactions') { const c = catByName(v); if (c) r.group = c.group; } } });
+    return mutate(d => { const r = d[el.dataset.edit].find(x => x.id === el.dataset.id); if (r) { r[el.dataset.f] = v; touch(r); if (el.dataset.edit === 'settings' && /^(barclays|amex)Balance$/.test(el.dataset.f)) r.balancesAsAt = todayStr(); if (el.dataset.f === 'category' && el.dataset.edit === 'transactions') { const c = catByName(v); if (c) r.group = c.group; } } });
   }
   if (el.name === 'item' && el.form?.id === 'quickForm' && !el.form.querySelector('input[name=category]:checked')) return applyGuess(el.form, guessFor(el.value, num(el.form.amount.value)));
   if (el.dataset.salary) {
@@ -1385,6 +1502,7 @@ document.addEventListener('submit', async e => {
     if (!date.startsWith(settings().month)) toast(`That date is outside ${monthLabel(settings().month)}.`);
     return mutate(d => d.log.push({id: newId(), updatedAt: nowIso(), date, account, item, amount, category, group: catByName(category)?.group || ''}), `Logged ${money(amount)}, ${item}.`);
   }
+  if (f.id === 'acctForm') return mutate(d => d.accounts.push({id: newId(), updatedAt: nowIso(), name: fd.name.trim(), type: fd.type}), `Added ${fd.name.trim()}.`);
   if (f.id === 'catForm') return mutate(d => d.categories.push({id: newId(), updatedAt: nowIso(), name: fd.name.trim(), group: fd.group, budget: num(fd.budget) || 0, status: 'Active'}), 'Category added.');
   if (f.id === 'pwForm') {
     if (fd.n1.length < 14) return toast('Use at least 14 characters.');

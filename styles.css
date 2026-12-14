@@ -278,3 +278,27 @@ button.wide { display: flex; align-items: center; justify-content: center; gap: 
   header.top .status { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
 }
 @media (max-width: 899px) { .shell .status .cm { display: none; } }
+/* v2.1 accounts */
+.s-orange { background: #f97316; } .s-violet { background: #7c3aed; }
+.acards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); margin-top: 12px; }
+.acard { margin: 0; display: grid; gap: 8px; align-content: start; }
+.ah { display: flex; align-items: center; gap: 12px; }
+.ah .tile { width: 38px; height: 38px; border-radius: 12px; } .ah .tile .ic { width: 19px; height: 19px; }
+.ah .pt { gap: 3px; }
+.aname { font-weight: 650; font-size: .95rem; padding: 3px 6px; background: transparent; border-color: transparent; }
+.aname:hover, .aname:focus { border-color: var(--field-edge); background: var(--bg); }
+.atype { font-size: .76rem; padding: 2px 6px; width: auto; background: transparent; border-color: transparent; color: var(--muted); }
+.atype:hover, .atype:focus { border-color: var(--field-edge); }
+.abig { margin-left: auto; text-align: right; font-size: 1.3rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; white-space: nowrap; }
+.abig small { display: block; font-size: .68rem; font-weight: 500; color: var(--muted); }
+.ah .link { padding: 4px; } .ah .link .ic { width: 15px; height: 15px; }
+.acard .stack { margin: 2px 0 0; height: 8px; }
+.stack > i.near { background: var(--warn); }
+.acard p { margin: 0; }
+.aform { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+.aform input.n { max-width: none; text-align: right; }
+.due { padding: 8px 10px; border-radius: 10px; background: rgb(255 255 255 / .05); }
+.chip-btn { display: inline-flex; align-items: center; gap: 6px; } .chip-btn .ic { width: 14px; height: 14px; }
+@media (max-width: 899px) { .acards { grid-template-columns: 1fr; } }
+.acards { align-items: start; }
+@media (max-width: 899px) { .aform input, .aname { font-size: 16px; } }

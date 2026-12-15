@@ -7,12 +7,14 @@
  * - The app locks (wipes the key and decrypted data from memory) as soon as it is hidden,
  *   and after a period of inactivity. While locked, only ciphertext exists anywhere.
  * - The page cannot talk to any server: Content-Security-Policy sets connect-src 'none'.
+ * - Every code file is pinned by hash (SRI in index.html, SHA-256 in sw.js); altered files are refused.
+ * - The app refuses to run inside a frame on another page (clickjacking guard).
  * - Every save passes a guard that refuses card numbers, sort codes, account numbers and IBANs.
  * - Sync between devices is by encrypted backup file (for example via iCloud Drive). It is never decrypted outside the app.
  */
 'use strict';
 
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.4.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid', 'accounts'];
@@ -1571,5 +1573,6 @@ document.addEventListener('submit', async e => {
 
 /* ---------- start ---------- */
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
-if (!window.isSecureContext || !crypto.subtle) $('#root').innerHTML = '<div class="lock"><div class="panel"><h1>Cannot start securely</h1><p>This browser context has no secure crypto. Open the app over HTTPS.</p></div></div>';
+if (window.top !== window.self) $('#root').innerHTML = '<div class="lock"><div class="panel"><h1>Opened inside another page</h1><p>For your safety Budget only runs in its own window. Open it directly from its address.</p></div></div>';
+else if (!window.isSecureContext || !crypto.subtle) $('#root').innerHTML = '<div class="lock"><div class="panel"><h1>Cannot start securely</h1><p>This browser context has no secure crypto. Open the app over HTTPS.</p></div></div>';
 else { readAddLink(); renderLock(); }

@@ -337,3 +337,5 @@ a.btnlink { display: inline-block; background: var(--accent); color: var(--accen
 .pfl .err { font-size: .78rem; min-height: 0; }
 #profileSetup, #profileEdit { grid-template-columns: minmax(0, 1fr); max-width: 440px; }
 #profileSetup p, #profileEdit p { margin: 0; }
+.step2 .row { flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 8px; }
+.step2 p { margin: 6px 0; }

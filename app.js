@@ -14,7 +14,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.5.1';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid', 'accounts'];
@@ -274,11 +274,13 @@ async function loadUsers() {
   catch (e) { admin.err = e.message; admin.users = admin.users || []; }
   admin.busy = false; if (session && view === 'more' && subview.more === 'users') render();
 }
-function inviteMail(email) {
+function inviteText(email) {
   const url = location.origin + '/';
-  const body = `Hi,\n\nI've invited you to Budget, a private budgeting app.\n\n1. Open ${url}\n2. Enter this email address: ${email}\n3. Type in the one-time code you're sent by email.\n\nThen choose a name and username and set your own passphrase. Your budget is encrypted on your own device. Nobody else can see it, including me.\n\nNever put bank, card or address details into your profile.`;
-  return `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent("You're invited to Budget")}&body=${encodeURIComponent(body)}`;
+  return `Hi,\n\nI've invited you to Budget, a private budgeting app.\n\n1. Open ${url}\n2. Enter this email address: ${email}\n3. Type in the one-time code you're sent by email.\n\nThen choose a name and username and set your own passphrase. Your budget is encrypted on your own device. Nobody else can see it, including me.\n\nNever put bank, card or address details into your profile.`;
 }
+const INVITE_SUBJECT = "You're invited to Budget";
+const inviteMail = email => `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(INVITE_SUBJECT)}&body=${encodeURIComponent(inviteText(email))}`;
+const inviteGmail = email => `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(email)}&su=${encodeURIComponent(INVITE_SUBJECT)}&body=${encodeURIComponent(inviteText(email))}`;
 async function start() { await loadAccount(); signedIn && !signedIn.profile?.username ? renderProfileSetup() : renderLock(); }
 
 function enterApp() { navigator.storage?.persist?.().catch(() => {}); lastActivity = Date.now(); document.body.classList.add('unlocked'); view = pendingAdd ? 'add' : 'home'; render(); }
@@ -1293,11 +1295,14 @@ function vUsers() {
   const rows = u.map(r => `<tr><td>${r.name ? `<b>${esc(r.name)}</b><div class="small muted">@${esc(r.username)}</div>` : '<span class="muted">Not signed in yet</span>'}</td>
     <td class="small">${esc(r.email)}${r.admin ? ' <span class="chip ok">Admin</span>' : ''}${r.access === false ? ' <span class="chip bad">Not on access list</span>' : ''}</td>
     <td class="small">${r.joined_at ? 'Joined ' + esc(fmtDay(r.joined_at.slice(0, 10))) : 'Invited ' + esc(fmtDay(r.invited_at.slice(0, 10)))}</td>
-    <td>${r.admin ? '' : `${r.joined_at ? '' : `<a class="link small" href="${esc(inviteMail(r.email))}">Resend</a> `}<button class="link danger-link small" data-act="rmUser" data-email="${esc(r.email)}">Remove</button>`}</td></tr>`).join('');
+    <td>${r.admin ? '' : `${r.joined_at ? '' : `<a class="link small" href="${esc(inviteGmail(r.email))}" target="_blank" rel="noopener noreferrer">Send invite</a> `}<button class="link danger-link small" data-act="rmUser" data-email="${esc(r.email)}">Remove</button>`}</td></tr>`).join('');
   return `<h1>Users</h1>
-  <div class="panel"><h2>Invite someone</h2>
+  ${inv ? `<div class="panel hero step2"><div class="label">Step 2 of 2: send the invite</div>
+    <p><b>${esc(inv)}</b> can sign in now, but <b>hasn't been told yet</b>. Budget doesn't send emails itself, so send the invite from your own email.</p>
+    <div class="row"><a class="primary btnlink" href="${esc(inviteGmail(inv))}" target="_blank" rel="noopener noreferrer">Open the invite in Gmail</a>
+      <a class="link" href="${esc(inviteMail(inv))}">Use another mail app</a><button class="link" data-act="copyInvite">Copy the invite text</button><button class="link" data-act="inviteDone">Done</button></div></div>` : ''}
+  <div class="panel"><h2>${inv ? 'Invite someone else' : 'Step 1 of 2: add their email'}</h2>
     <form id="inviteForm" class="form" autocomplete="off" novalidate><label>Email address<input name="email" type="email" inputmode="email" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" required></label><button class="primary">Add to access list</button></form>
-    ${inv ? `<div class="panel banner"><b>${esc(inv)} can now sign in.</b> Send them the invitation from your own email. <a class="primary btnlink" href="${esc(inviteMail(inv))}">Write the invitation email</a></div>` : ''}
     <p class="small muted">Only people on this list can open Budget. Each person gets their own private, encrypted budget. You can't see theirs and they can't see yours.</p></div>
   ${admin.err ? `<div class="panel banner"><b>Problem:</b> ${esc(admin.err)}</div>` : ''}
   ${!admin.accessOk ? '<div class="panel banner"><b>Couldn’t read the Cloudflare access list.</b> The list below is from Budget’s records and may not match who can actually sign in.</div>' : ''}
@@ -1527,6 +1532,8 @@ document.addEventListener('click', async e => {
   const a = t.dataset.act, id = t.dataset.id;
   if (t.closest('.pop')) ui.pop = null;
   if (a === 'lock') lock('Locked.');
+  else if (a === 'inviteDone') { admin.invited = null; render(); }
+  else if (a === 'copyInvite') { try { await navigator.clipboard.writeText(`${INVITE_SUBJECT}\n\n${inviteText(admin.invited)}`); toast('Invite text copied.'); } catch { toast('Copy failed.'); } }
   else if (a === 'rmUser') {
     const em = t.dataset.email; if (!confirm(`Remove ${em}? They will be signed out and lose access to Budget.`)) return;
     t.disabled = true;
@@ -1647,7 +1654,7 @@ document.addEventListener('submit', async e => {
     const email = String(f.elements.namedItem('email').value || '').trim().toLowerCase();
     if (!RX_EMAIL.test(email)) return toast('Enter a valid email address.');
     const btn = f.querySelector('button'); btn.disabled = true;
-    try { const j = await api('POST', '/api/admin/users', {email}); admin.invited = email; toast(j.already ? `${email} was already invited. Access list checked.` : `${email} added.`); }
+    try { const j = await api('POST', '/api/admin/users', {email}); admin.invited = email; toast(j.already ? `${email} was already on the list. Send the invite below.` : `Added. Now send the invite.`); scrollTo(0, 0); }
     catch (err) { toast(err.message); }
     btn.disabled = false; return loadUsers();
   }

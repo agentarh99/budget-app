@@ -4,13 +4,13 @@
 // Integrity: every file below has a pinned SHA-256 hash. On install the worker downloads each file
 // fresh, checks it against its hash, and refuses to install (keeping the previous version) if any
 // file has been altered. The hashes are written by scripts/stamp.py; do not edit them by hand.
-const CACHE = 'vault-budget-v14';
+const CACHE = 'vault-budget-v15';
 const HASHES = {
   /*HASHES-START*/
-  './': 'b71b99a4e9320c2cdfbe7b38a70dda636770fda1a86d4b362f0f5f32322d8852',
-  './index.html': 'b71b99a4e9320c2cdfbe7b38a70dda636770fda1a86d4b362f0f5f32322d8852',
-  './app.js': '61f28b1513f52cbd23fec54280211434391dbbf09366097532a9a6057230e029',
-  './styles.css': 'c9b71572b7eb2c4ec81b88a24d7d4496bbac84241d60a863a4c12ac0f868cd43',
+  './': '05dfac81797f846e1947d5b431080b55d170c962aff2c13155840b79620499c9',
+  './index.html': '05dfac81797f846e1947d5b431080b55d170c962aff2c13155840b79620499c9',
+  './app.js': 'e4170c026880c88257e68cf4cea48c956f49d8a2ee3ec3134b993cdd5b29e5f8',
+  './styles.css': '76b47e533896eee1da79aa18edf44d8a7b40a2ad9b2d680a4b92a0c698446bc6',
   './statements.js': 'f638239e70604d19b54cdd3e558988d17e37fca6021e2c912e2d9f8623b487e7',
   './manifest.webmanifest': '4cc88e4cefef968a48446978552968b9e0c5c51a749bbf4650493006137a0dce',
   './icon-192.png': '832d8a650e1c684a7eeb1809d0cd93cae53bcdd5af5fa8a865dd6daa2fd9b46c',

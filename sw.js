@@ -4,13 +4,13 @@
 // Integrity: every file below has a pinned SHA-256 hash. On install the worker downloads each file
 // fresh, checks it against its hash, and refuses to install (keeping the previous version) if any
 // file has been altered. The hashes are written by scripts/stamp.py; do not edit them by hand.
-const CACHE = 'vault-budget-v13';
+const CACHE = 'vault-budget-v14';
 const HASHES = {
   /*HASHES-START*/
-  './': '98ad7e46c70a65d9db48655cb65e51ea39eb9563ff5c8d535eade67dd3e05406',
-  './index.html': '98ad7e46c70a65d9db48655cb65e51ea39eb9563ff5c8d535eade67dd3e05406',
-  './app.js': 'dcce39a67153b43702c8642223a0253e2c4de26e985392aeedc6aee9898aef5d',
-  './styles.css': 'aeae128d3f02e0fc841b6bbb033cb63d46f352f2f3c3be012b35c9a7826846a5',
+  './': 'b71b99a4e9320c2cdfbe7b38a70dda636770fda1a86d4b362f0f5f32322d8852',
+  './index.html': 'b71b99a4e9320c2cdfbe7b38a70dda636770fda1a86d4b362f0f5f32322d8852',
+  './app.js': '61f28b1513f52cbd23fec54280211434391dbbf09366097532a9a6057230e029',
+  './styles.css': 'c9b71572b7eb2c4ec81b88a24d7d4496bbac84241d60a863a4c12ac0f868cd43',
   './statements.js': 'f638239e70604d19b54cdd3e558988d17e37fca6021e2c912e2d9f8623b487e7',
   './manifest.webmanifest': '4cc88e4cefef968a48446978552968b9e0c5c51a749bbf4650493006137a0dce',
   './icon-192.png': '832d8a650e1c684a7eeb1809d0cd93cae53bcdd5af5fa8a865dd6daa2fd9b46c',
@@ -46,6 +46,7 @@ self.addEventListener('install', e => e.waitUntil((async () => {
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks =>
   Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
-  if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
+  const u = new URL(e.request.url);
+  if (e.request.method !== 'GET' || u.origin !== location.origin || u.pathname.startsWith('/api/')) return; // account API: always live, never cached
   e.respondWith(caches.match(e.request, {ignoreSearch: true}).then(r => r || fetch(e.request)));
 });

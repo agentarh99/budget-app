@@ -14,12 +14,16 @@
  */
 'use strict';
 
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.5.0';
 const DB_NAME = 'vault-budget';
 const KDF_ITER = 600000;
 const COLLECTIONS = ['settings', 'categories', 'payments', 'transactions', 'debts', 'subscriptions', 'sinking', 'history', 'log', 'paid', 'accounts'];
 const GROUPS = ['Income', 'Fixed', 'Variable essentials', 'Discretionary', 'Debt & BNPL', 'Sinking funds', 'Savings & investing', 'Excluded'];
 const ACCOUNTS = ['Barclays', 'Amex'];
+// Vaults made before v2.5 have Barclays and Amex built in. A blank vault (v2.5+) sets builtinAccounts: false
+// and has only the accounts its owner adds.
+const legacyAccts = () => settings().builtinAccounts !== false;
+const acctNames = () => legacyAccts() ? ACCOUNTS : ((D().accounts || []).map(r => r.name).filter(Boolean).concat(['Cash']));
 
 /* ---------- small helpers ---------- */
 const $ = s => document.querySelector(s);
@@ -220,6 +224,63 @@ async function throttled() {
   const until = (await kvGet('failAt') || 0) + await failDelay();
   return Date.now() < until ? `Too many attempts. Try again in ${Math.ceil((until - Date.now()) / 1000)} seconds.` : null;
 }
+/* ---------- account: invite-only sign-in (Cloudflare Access) with name and username only ---------- */
+// signedIn: false = no account server (single-user mode, e.g. GitHub Pages or a file), else {email, isAdmin, profile}.
+// Budget data never goes to the server: each person's vault stays encrypted on their own devices.
+let signedIn = false;
+const admin = {users: null, busy: false, err: '', accessOk: true, invited: null};
+const RX_NAME = /^[\p{L}][\p{L}' .-]{0,58}[\p{L}.]$/u, RX_USER = /^[a-z][a-z0-9_.]{2,23}$/, RX_EMAIL = /^[a-z0-9._%+-]{1,64}@[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+async function api(method, path, body) {
+  let r;
+  try { r = await fetch(path, {method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', headers: body ? {'Content-Type': 'application/json'} : {}, body: body ? JSON.stringify(body) : undefined}); }
+  catch { throw Object.assign(new Error('Could not reach the server. Your sign-in may have expired: reload the page to sign in again.'), {status: 0}); }
+  const j = (r.headers.get('Content-Type') || '').includes('application/json') ? await r.json().catch(() => ({})) : {};
+  if (!r.ok) throw Object.assign(new Error(j.error || `Request failed (${r.status}).`), {status: r.status, fields: j.fields || {}});
+  return j;
+}
+async function loadAccount() {
+  try { const me = await api('GET', '/api/me'); if (me && me.email) signedIn = me; } catch { signedIn = false; }
+}
+function profileCheck(name, username) {
+  const e = {}; name = String(name || '').trim().replace(/\s+/g, ' '); username = String(username || '').trim().toLowerCase();
+  if (!RX_NAME.test(name)) e.name = 'Use 2 to 60 letters. Spaces, hyphens and apostrophes are fine. No numbers.';
+  if (!RX_USER.test(username)) e.username = 'Use 3 to 24 characters: letters, numbers, dots or underscores, starting with a letter.';
+  else if ((username.match(/\d/g) || []).length > 4) e.username = 'Use no more than 4 numbers.';
+  return {e, name, username};
+}
+const profileFields = p => `<label class="pfl">Your name<input name="name" maxlength="60" autocomplete="name" value="${esc(p?.name || '')}" required><span class="err" data-ferr="name"></span></label>
+  <label class="pfl">Preferred username<input name="username" maxlength="24" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" value="${esc(p?.username || '')}" required><span class="err" data-ferr="username"></span></label>
+  <p class="small muted">That is all Budget keeps about you, with the email you signed in with. Never enter bank, card or address details here.</p>`;
+async function saveProfile(f) {
+  f.querySelectorAll('[data-ferr]').forEach(x => x.textContent = '');
+  const {e, name, username} = profileCheck(f.elements.namedItem('name').value, f.elements.namedItem('username').value);
+  const show = errs => Object.entries(errs).forEach(([k, v]) => { const x = f.querySelector(`[data-ferr="${k}"]`); if (x) x.textContent = v; });
+  if (Object.keys(e).length) { show(e); return false; }
+  const btn = f.querySelector('button'); btn.disabled = true;
+  try { signedIn = await api('PUT', '/api/me', {name, username}); return true; }
+  catch (err) { show(err.fields || {}); if (!Object.keys(err.fields || {}).length) toast(err.message); return false; }
+  finally { btn.disabled = false; }
+}
+function renderProfileSetup() {
+  $('#root').innerHTML = `<div class="lock"><div class="panel"><h1>Welcome to Budget</h1>
+    <p class="muted">You are signed in as <b>${esc(signedIn.email)}</b>. Tell us what to call you, then set up your own encrypted budget on this device. Nobody else can see it.</p>
+    <form id="profileSetup" class="form" autocomplete="off" novalidate>${profileFields(signedIn.profile)}<button class="primary">Continue</button></form></div></div>`;
+  const f = $('#profileSetup'); f.elements.namedItem('name').focus();
+  f.onsubmit = async e => { e.preventDefault(); if (await saveProfile(f)) renderLock(); };
+}
+async function loadUsers() {
+  admin.busy = true; admin.err = '';
+  try { const j = await api('GET', '/api/admin/users'); admin.users = j.users; admin.accessOk = j.accessOk; }
+  catch (e) { admin.err = e.message; admin.users = admin.users || []; }
+  admin.busy = false; if (session && view === 'more' && subview.more === 'users') render();
+}
+function inviteMail(email) {
+  const url = location.origin + '/';
+  const body = `Hi,\n\nI've invited you to Budget, a private budgeting app.\n\n1. Open ${url}\n2. Enter this email address: ${email}\n3. Type in the one-time code you're sent by email.\n\nThen choose a name and username and set your own passphrase. Your budget is encrypted on your own device. Nobody else can see it, including me.\n\nNever put bank, card or address details into your profile.`;
+  return `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent("You're invited to Budget")}&body=${encodeURIComponent(body)}`;
+}
+async function start() { await loadAccount(); signedIn && !signedIn.profile?.username ? renderProfileSetup() : renderLock(); }
+
 function enterApp() { navigator.storage?.persist?.().catch(() => {}); lastActivity = Date.now(); document.body.classList.add('unlocked'); view = pendingAdd ? 'add' : 'home'; render(); }
 function setSession(o) {
   COLLECTIONS.forEach(c => o.state.data[c] = o.state.data[c] || []);
@@ -594,7 +655,7 @@ function vAdd() {
       <label class="opt other"><input type="radio" name="category" value="__other" ${cat && !inTop ? 'checked' : ''}><span>Other</span>
       <select name="categoryOther" aria-label="Other category"><option value="">Choose</option>${all.map(c => `<option ${c === cat && !inTop ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
     <div class="label small muted">Paid with</div>
-    <div class="chips">${ACCOUNTS.map(a => `<label class="opt"><input type="radio" name="account" value="${a}" ${a === account ? 'checked' : ''}><span>${a}</span></label>`).join('')}</div>
+    <div class="chips">${acctNames().map(a => `<label class="opt"><input type="radio" name="account" value="${a}" ${a === account ? 'checked' : ''}><span>${a}</span></label>`).join('')}</div>
     <details><summary class="small">Date: today</summary><input type="date" name="date" value="${todayStr()}"></details>
     <button class="primary wide">Add</button>
   </form>
@@ -638,7 +699,7 @@ function billMatches() {
 function vClose() {
   const s = settings(), m = s.month, r = reconcile(), label = monthLabel(m), next = monthLabel(addMonths(m, 1));
   const tx = D().transactions.filter(t => (t.date || '').startsWith(m));
-  const counts = ACCOUNTS.map(a => [a, tx.filter(t => t.account === a).length]);
+  const counts = acctNames().map(a => [a, tx.filter(t => t.account === a).length]);
   const unpaid = dueThisMonth().filter(p => !isPaid(p.id)), found = billMatches(), foundIds = new Set(found.map(f => f.p.id));
   const uncats = tx.filter(t => t.category === 'Uncategorised');
   const unmatched = r.hasStatement ? r.unmatched : [];
@@ -665,16 +726,16 @@ function vClose() {
       ${unmatched.length ? `<p class="small">Logged but not on the statement. Delete it if it was a mistake or a duplicate; keep it if it will show on next month's statement.</p><table class="small">${unmatched.map(l => `<tr><td>${esc(l.date)}</td><td>${esc(l.account)}</td><td>${esc(l.item)}</td><td class="num">${money(l.amount)}</td><td><button class="link" data-act="delLog" data-id="${l.id}">Delete</button></td></tr>`).join('')}</table>` : ''}`, true)}
   ${step(5, 'Confirm closing balances', (s.balancesAsAt || '') >= m + '-25',
     `<p class="small">These become the opening balances for ${esc(next)}. Importing a statement can fill them in for you.</p>
-    <form id="closeBal" class="form" autocomplete="off"><label>Barclays<input name="barclaysBalance" inputmode="decimal" value="${s.barclaysBalance ?? ''}"></label>
+    ${!legacyAccts() ? '<p class="small">Update each account on All accounts.</p><button data-tab="accounts">Go to All accounts</button>' : `<form id="closeBal" class="form" autocomplete="off"><label>Barclays<input name="barclaysBalance" inputmode="decimal" value="${s.barclaysBalance ?? ''}"></label>
     <label>Amex<input name="amexBalance" inputmode="decimal" value="${s.amexBalance ?? ''}"></label>
-    <label>As at<input type="date" name="balancesAsAt" value="${esc(s.balancesAsAt || '')}"></label><button>Save</button></form>`)}
+    <label>As at<input type="date" name="balancesAsAt" value="${esc(s.balancesAsAt || '')}"></label><button>Save</button></form>`}`)}
   <div class="panel"><h2>6. Close ${esc(label)} and start ${esc(next)}</h2>
     <p class="small">Marks ${esc(label)} reconciled, carries the balances forward, and starts ${esc(next)} with no bills ticked. Everything from ${esc(label)} is kept.</p>
     <button class="primary" data-act="closeMonth">Close ${esc(label)}</button></div>`;
 }
 function closeTodo() {
   const s = settings(), m = s.month, tx = D().transactions.filter(t => (t.date || '').startsWith(m)), out = [];
-  ACCOUNTS.forEach(a => { if (!tx.some(t => t.account === a)) out.push(`no ${a} statement lines`); });
+  acctNames().filter(a => a !== 'Cash').forEach(a => { if (!tx.some(t => t.account === a)) out.push(`no ${a} statement lines`); });
   const u = dueThisMonth().filter(p => !isPaid(p.id)).length; if (u) out.push(`${u} bill${u === 1 ? '' : 's'} not ticked`);
   const c = tx.filter(t => t.category === 'Uncategorised').length; if (c) out.push(`${c} uncategorised line${c === 1 ? '' : 's'}`);
   return out;
@@ -716,8 +777,8 @@ function allAccounts() {
     const dueFull = a.type === 'Credit card' ? a.statementBalance : (T.credit ? monthly : null);
     return {...a, T, plans, closedPlans, balance, balFromPlans: a.balance == null && planBal != null, monthly, payFromPlans: a.minPayment == null && planPay != null, available, util, dueDate, dueFull, fmap};
   };
-  out.push(mk({id: 'settings', builtin: true, name: 'Barclays', type: 'Current account', coll: 'settings'}, s, BUILTIN_FIELDS.Barclays));
-  out.push(mk({id: 'settings', builtin: true, name: 'Amex', type: 'Credit card', coll: 'settings'}, s, BUILTIN_FIELDS.Amex));
+  if (legacyAccts()) out.push(mk({id: 'settings', builtin: true, name: 'Barclays', type: 'Current account', coll: 'settings'}, s, BUILTIN_FIELDS.Barclays));
+  if (legacyAccts()) out.push(mk({id: 'settings', builtin: true, name: 'Amex', type: 'Credit card', coll: 'settings'}, s, BUILTIN_FIELDS.Amex));
   (D().accounts || []).forEach(r => { const f = {}; ['balance', 'limit', 'statementBalance', 'minPayment', 'dueDay', 'rate', 'endMonth', 'promoEndDate'].forEach(k => f[k] = k);
     out.push(mk({id: r.id, name: r.name || 'Account', type: r.type || 'Current account', note: r.note, coll: 'accounts'}, r, f)); });
   return out;
@@ -830,6 +891,8 @@ function vAccounts() {
 
 /* ---------- v2 shell: glass sidebar, quick-action rail, pop-overs, phone dock ---------- */
 const ICON = {
+  user: '<circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20.5c.8-3.9 3.8-6 7.5-6s6.7 2.1 7.5 6"/>',
+  users: '<circle cx="9" cy="8.5" r="3.3"/><path d="M2.8 19.5c.7-3.4 3.2-5.2 6.2-5.2s5.5 1.8 6.2 5.2"/><path d="M15.5 5.6a3.2 3.2 0 0 1 0 6.1M17.6 14.6c2 .7 3.3 2.4 3.7 4.9"/>',
   spark: '<path d="M12 2.5v19M2.5 12h19M5.3 5.3l13.4 13.4M18.7 5.3 5.3 18.7"/>',
   home: '<path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1H15v-6H9v6H4.5a1 1 0 0 1-1-1z"/>',
   month: '<rect x="3.5" y="4.5" width="17" height="16" rx="2.5"/><path d="M3.5 9.5h17M8 2.5v4M16 2.5v4M9 15l2 2 4-4"/>',
@@ -874,11 +937,13 @@ function navModel() {
     {h: 'Accounts', items: [{k: 'accounts', tab: 'accounts', l: 'All accounts', i: 'wallet'}], accounts: [
       ...allAccounts().map(a => ({tile: a.T.tile, i: a.T.i, l: a.name, v: acctSummary(a), attr: 'data-tab="accounts"',
         dot: (a.name === 'Barclays' && a.builtin && ms.unloggedB > 1) || (a.name === 'Amex' && a.builtin && ms.unloggedA > 1) || (a.util != null && a.util >= 0.9)})),
-      {tile: x.safe < 0 ? 's-red' : 's-green', i: 'wallet', l: 'Safe to spend', v: money(x.safe), attr: 'data-tab="home"'}]},
+      ...(legacyAccts() ? [{tile: x.safe < 0 ? 's-red' : 's-green', i: 'wallet', l: 'Safe to spend', v: money(x.safe), attr: 'data-tab="home"'}] : [])]},
     {h: 'Planning', items: [{k: 'more:payments', sub: 'payments', l: 'Payment calendar', i: 'payments', n: unticked || ''}, {k: 'more:subs', sub: 'subs', l: 'Subscriptions', i: 'subs'},
       {k: 'more:sinking', sub: 'sinking', l: 'Sinking funds', i: 'sinking'}, {k: 'more:history', sub: 'history', l: 'History', i: 'history'}]},
     {h: 'Month end', items: [{k: 'more:close', sub: 'close', l: 'Close the month', i: 'close', dot: ended}, {k: 'more:import', sub: 'import', l: 'Import statements', i: 'import'}]},
-    {h: 'Vault', items: [{k: 'more:sync', sub: 'sync', l: 'Backup and sync', i: 'sync'}, {k: 'more:settings', sub: 'settings', l: 'Settings', i: 'settings'}, {k: 'more:security', sub: 'security', l: 'Security', i: 'security'}]},
+    {h: 'Vault', items: [{k: 'more:sync', sub: 'sync', l: 'Backup and sync', i: 'sync'}, {k: 'more:settings', sub: 'settings', l: 'Settings', i: 'settings'}, {k: 'more:security', sub: 'security', l: 'Security', i: 'security'},
+      ...(signedIn ? [{k: 'more:profile', sub: 'profile', l: 'Your profile', i: 'user'}] : [])]},
+    ...(signedIn && signedIn.isAdmin ? [{h: 'Admin', items: [{k: 'more:users', sub: 'users', l: 'Users', i: 'users'}]}] : []),
   ];
 }
 function quickButtons(nAlerts, skipAdd) {
@@ -898,7 +963,7 @@ function vSide(key, nAlerts) {
         <button class="chev mobx" data-ui="close" aria-label="Close menu">${ic('x')}</button></div>
       <div class="miniq">${quickButtons(nAlerts)}</div>
       <div class="navscroll"><span class="glide" aria-hidden="true"></span>${secs}</div>
-      <div class="foot"><span class="avatar">${ic('security')}</span><span class="who"><b>Encrypted</b><span>Version ${APP_VERSION}</span></span>
+      <div class="foot"><span class="avatar">${ic('security')}</span><span class="who"><b>${signedIn && signedIn.profile?.username ? esc('@' + signedIn.profile.username) : 'Encrypted'}</b><span>Version ${APP_VERSION}</span></span>
         <button class="rb lockb" data-act="lock" aria-label="Lock now" title="Lock now">${ic('lock')}</button></div>
     </div>
     <div class="rail">${quickButtons(nAlerts)}<span class="railtext">${esc(label)}</span></div>
@@ -919,9 +984,9 @@ function alertsList() {
   if (t.slice(0, 7) > s.month) out.push({tone: 'amber', i: 'close', h: `${monthLabel(s.month)} has ended`, p: 'Close it when both statements are in.', go: 'data-sub="close"', b: 'Close'});
   if (x.overdue.length) out.push({tone: 'red', i: 'payments', h: `${x.overdue.length} bill${x.overdue.length === 1 ? '' : 's'} not ticked`, p: 'Due before today, so still counted as going out.', go: 'data-tab="home"', b: 'Review'});
   if (x.late) out.push({tone: 'amber', i: 'wallet', h: 'Salary not ticked', p: `It was due ${fmtDay(x.payday)}.`, go: 'data-tab="home"', b: 'Tick'});
-  if (x.stale) out.push({tone: 'amber', i: 'balance', h: 'Balances out of date', p: s.balancesAsAt ? `Last updated ${fmtDay(s.balancesAsAt)}.` : 'Never updated.', go: 'data-pop="bal"', b: 'Update'});
+  if (legacyAccts() && x.stale) out.push({tone: 'amber', i: 'balance', h: 'Balances out of date', p: s.balancesAsAt ? `Last updated ${fmtDay(s.balancesAsAt)}.` : 'Never updated.', go: 'data-pop="bal"', b: 'Update'});
   const unl = Math.max(0, ms.unloggedB) + Math.max(0, ms.unloggedA);
-  if (!x.stale && unl > 1) out.push({tone: 'blue', i: 'pen', h: `${money(unl)} not logged`, p: 'Gone from your accounts but not in a category yet.', go: 'data-tab="log"', b: 'Log'});
+  if (legacyAccts() && !x.stale && unl > 1) out.push({tone: 'blue', i: 'pen', h: `${money(unl)} not logged`, p: 'Gone from your accounts but not in a category yet.', go: 'data-tab="log"', b: 'Log'});
   b.top.filter(r => r.so - r.c.budget > b.tol).slice(0, 3).forEach(r => out.push({tone: 'red', i: 'budget', h: `${r.c.name} over budget`, p: `${money(r.so)} of ${money(r.c.budget)} so far.`, go: 'data-tab="home"', b: 'View'}));
   allAccounts().forEach(a => {
     if (a.dueFull && a.dueDate && daysBetween(a.dueDate, t) <= 5) out.push({tone: 'amber', i: 'payments', h: `${a.name} payment due ${fmtDay(a.dueDate)}`, p: `${money(a.dueFull)}${a.type === 'Credit card' && a.minPayment != null ? `, minimum ${money(a.minPayment)}` : ''}.`, go: 'data-tab="accounts"', b: 'View'});
@@ -944,10 +1009,11 @@ function vPop(k, alerts) {
   if (k === 'add') inner = `<div class="ph">Quick add</div>
     ${item('green', 'pen', 'Add a spend', 'Card or cash, in a couple of taps', 'data-tab="add"')}
     ${item('blue', 'month', 'Log a one-off', 'On This month, with date and account', 'data-tab="log"')}
-    ${item('orange', 'file', 'Import a statement', 'Barclays or Amex PDF', 'data-sub="import"')}
+    ${legacyAccts() ? item('orange', 'file', 'Import a statement', 'Barclays or Amex PDF', 'data-sub="import"') : ''}
     ${item('slate', 'payments', 'Add a scheduled bill', 'Goes into the payment calendar', 'data-sub="payments"')}
     ${item('violet', 'tag', 'Add a category', 'With a monthly budget', 'data-tab="budget"')}
     ${item('blue', 'wallet', 'Add an account', 'Current, savings, card, store credit, BNPL or loan', 'data-tab="accounts"')}`;
+  else if (k === 'bal' && !legacyAccts()) inner = `<div class="ph">Update balances</div><p class="small">Update each account's balance on All accounts.</p><button class="primary wide" data-tab="accounts">Go to All accounts</button>`;
   else if (k === 'bal') { const x = safeToSpend();
     inner = `<div class="ph">Update balances</div>
     <form id="popBal" class="pform" autocomplete="off">
@@ -1026,8 +1092,8 @@ function dueRow(p) { const r = paidRec(p.id), paid = !!r?.paid, act = r?.actual,
     <td class="num"><input class="n" data-actual="${p.id}" inputmode="decimal" placeholder="${paid ? '' : '£'}" value="${act != null ? Number(act).toFixed(2) : ''}" aria-label="Actual amount paid"></td></tr>`; }
 function vHome() {
   const s = settings();
-  if (!D().categories.length) return `<h1>Welcome</h1><div class="panel"><p>Your vault is empty. Import your starting data (the seed file I prepared from your workbook) or an encrypted backup from your other device.</p>
-    <button class="primary" data-act="goImport">Import data</button></div>`;
+  if (!D().categories.length) return `<h1>Welcome</h1><div class="panel"><p>Your vault is empty. Start with a blank budget and fill in your own figures, or import a starting data file or an encrypted backup from your other device.</p>
+    <div class="row"><button class="primary" data-act="startBlank">Start with a blank budget</button><button data-act="goImport">Import data</button></div></div>`;
   const ms = monthSummary(), rows = budgetRows();
   const spendGroups = ['Fixed', 'Variable essentials', 'Discretionary', 'Debt & BNPL', 'Sinking funds'];
   const spend = rows.filter(r => spendGroups.includes(r.c.group)).reduce((a, r) => a + r.avg, 0);
@@ -1039,11 +1105,12 @@ function vHome() {
   const ended = todayStr().slice(0, 7) > s.month;
   return `<h1>${esc(monthLabel(s.month))}</h1>
   ${ended ? `<div class="panel banner"><b>${esc(monthLabel(s.month))} has ended.</b> Close it when the statements are in. <button data-sub="close">Close the month</button></div>` : ''}
-  ${vSafe()}
+  ${!legacyAccts() ? (() => { const at = accountTotals(); return `${(D().accounts || []).length ? '' : '<div class="panel banner"><b>Add your accounts.</b> Your current account, savings and any cards, so Budget can track balances. <button data-tab="accounts">Add an account</button></div>'}
+  <div class="grid">${kpi('In your accounts', money(at.cash))}${kpi('Owed on cards and credit', money(at.owed))}${kpi('Still to go out', money(ms.outstanding))}</div>`; })() : `${vSafe()}
   <p class="muted small">Balances as at ${esc(s.balancesAsAt || 'not set')}. Update them in More, Settings.</p>
   <div class="grid">${kpi('Barclays balance', money(s.barclaysBalance))}${kpi('Still to go out', money(ms.outstanding))}
     ${kpi('Month end, after bills and salary', money(ms.monthEnd), ms.monthEnd < 0 ? 'neg' : 'pos')}${kpi('Amex balance', money(s.amexBalance))}
-    ${kpi('Unlogged spend (Barclays)', money(ms.unloggedB), Math.abs(ms.unloggedB) > 1 ? 'warn' : '')}${kpi('Unlogged spend (Amex)', money(ms.unloggedA), Math.abs(ms.unloggedA) > 1 ? 'warn' : '')}</div>
+    ${kpi('Unlogged spend (Barclays)', money(ms.unloggedB), Math.abs(ms.unloggedB) > 1 ? 'warn' : '')}${kpi('Unlogged spend (Amex)', money(ms.unloggedA), Math.abs(ms.unloggedA) > 1 ? 'warn' : '')}</div>`}
   ${vHomeBudget()}
   <h2>Due this month</h2>
   <div class="panel scroll"><table class="due"><tr><th>Day</th><th>Item</th><th class="num">Forecast</th><th>Paid</th><th class="num">Actual</th></tr>
@@ -1062,7 +1129,7 @@ function vLog() {
   return `<h1>This month</h1><p class="muted small">Log one-off spends over ${money(s.threshold)}. Scheduled payments are ticked on Home. Smaller spends are picked up from the statement.</p>
   <div class="panel"><form id="logForm" class="form" autocomplete="off">
     <label>Date<input type="date" name="date" value="${todayStr()}" required></label>
-    <label>Account<select name="account">${ACCOUNTS.map(a => `<option>${a}</option>`).join('')}</select></label>
+    <label>Account<select name="account">${acctNames().map(a => `<option>${a}</option>`).join('')}</select></label>
     <label>Item<input name="item" placeholder="e.g. Christmas gifts, John Lewis" maxlength="80" required autocorrect="off"></label>
     <label>Amount (£)<input name="amount" inputmode="decimal" placeholder="85.00" required></label>
     <label>Category<select name="category">${cats.map(c => `<option ${c === 'Shopping' ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
@@ -1154,9 +1221,10 @@ function simpleTable(coll, cols, addLabel) {
 
 function vMore() {
   const sv = subview.more === 'reconcile' ? 'close' : (subview.more || 'close');
-  const tabs = [['close', 'Close the month'], ['payments', 'Payment calendar'], ['subs', 'Subscriptions'], ['sinking', 'Sinking funds'], ['history', 'History'], ['import', 'Import'], ['sync', 'Backup and sync'], ['settings', 'Settings'], ['security', 'Security']];
+  const tabs = [['close', 'Close the month'], ['payments', 'Payment calendar'], ['subs', 'Subscriptions'], ['sinking', 'Sinking funds'], ['history', 'History'], ['import', 'Import'], ['sync', 'Backup and sync'], ['settings', 'Settings'], ['security', 'Security'],
+    ...(signedIn ? [['profile', 'Your profile']] : []), ...(signedIn && signedIn.isAdmin ? [['users', 'Users']] : [])];
   const head = `<div class="sub">${tabs.map(([k, l]) => `<button data-sub="${k}" class="${sv === k ? 'on' : ''}">${l}</button>`).join('')}</div>`;
-  return head + ({close: vClose, payments: vPayments, subs: vSubs, sinking: vSinking, history: vHistory, import: vImport, sync: vSync, settings: vSettings, security: vSecurity}[sv])();
+  return head + ({close: vClose, payments: vPayments, subs: vSubs, sinking: vSinking, history: vHistory, import: vImport, sync: vSync, settings: vSettings, security: vSecurity, profile: signedIn ? vProfile : vClose, users: signedIn && signedIn.isAdmin ? vUsers : vClose}[sv])();
 }
 function vReconcile() {
   const s = settings(), r = reconcile();
@@ -1186,7 +1254,7 @@ function vImport() {
   <div class="panel"><h2>Statement PDF</h2><p class="small">Barclays current account or American Express statements. The PDF is read on this device: nothing is uploaded, and the file itself is not kept. Only date, merchant, amount and category are saved, and the totals are checked against the statement.</p>
     <input type="file" id="pdfFile" accept="application/pdf,.pdf"><div id="pdfPreview"></div></div>
   <div class="panel"><h2>Statement CSV</h2><p class="small">For a bank or Amex CSV export. Only date, description, amount and category are kept. Account numbers, sort codes, card numbers and references are stripped before anything is saved, and a row that still looks sensitive is refused.</p>
-    <div class="form"><label>Account<select id="csvAcct">${ACCOUNTS.map(a => `<option>${a}</option>`).join('')}</select></label>
+    <div class="form"><label>Account<select id="csvAcct">${acctNames().map(a => `<option>${a}</option>`).join('')}</select></label>
     <label>Statement month label<input id="csvPeriod" placeholder="e.g. Dec"></label>
     <label>File<input type="file" id="csvFile" accept=".csv,text/csv"></label></div>
     <div id="csvPreview"></div></div>
@@ -1204,19 +1272,42 @@ function vSettings() {
   const s = settings();
   const f = (l, k, t = 'num') => `<label>${esc(l)}<input name="${k}" ${t === 'num' ? 'inputmode="decimal"' : ''} value="${esc(s[k] ?? '')}"></label>`;
   return `<h1>Settings</h1><div class="panel"><form id="setForm" class="form" autocomplete="off">
-    ${f('Net monthly income', 'income')}${f('Barclays balance', 'barclaysBalance')}${f('Amex balance', 'amexBalance')}${f('Amex credit limit', 'amexLimit')}
+    ${f('Net monthly income', 'income')}${legacyAccts() ? `${f('Barclays balance', 'barclaysBalance')}${f('Amex balance', 'amexBalance')}${f('Amex credit limit', 'amexLimit')}
     <label>Balances as at<input type="date" name="balancesAsAt" value="${esc(s.balancesAsAt || '')}"></label>
-    ${f('Barclays at start of month', 'barclaysStart')}${f('Amex at start of month', 'amexStart')}${f('Rainy Day Saver balance', 'rainyDay')}
+    ${f('Barclays at start of month', 'barclaysStart')}${f('Amex at start of month', 'amexStart')}` : ''}${f('Rainy Day Saver balance', 'rainyDay')}
     <label>Payday (day of month)<input name="paydayDay" inputmode="numeric" value="${esc(s.paydayDay ?? '')}" placeholder="${paydayDay()} (from your salary history)"></label>
     <label>Payday this month, if different<input type="date" name="paydayOverride" value="${esc(s.paydayOverride || '')}"></label>
     ${f('Keep back as a buffer (£)', 'safeBuffer')}
     ${f('Log one-offs over (£)', 'threshold')}${f('Payment check tolerance (£)', 'tolerance')}${f('Match window (days)', 'matchWindow')}${f('Emergency fund target (months)', 'efMonths')}
     <button class="primary">Save</button></form></div>`;
 }
+function vProfile() {
+  return `<h1>Your profile</h1>
+  <div class="panel"><p class="small">Signed in as <b>${esc(signedIn.email)}</b>${signedIn.isAdmin ? ' (admin)' : ''}. Your email is set by your invitation and can't be changed here.</p>
+    <form id="profileEdit" class="form" autocomplete="off" novalidate>${profileFields(signedIn.profile)}<button class="primary">Save profile</button></form></div>
+  <p class="small muted">Your profile is the only thing stored on the server. Your budget stays encrypted on your devices.</p>`;
+}
+function vUsers() {
+  if (admin.users === null && !admin.busy) setTimeout(loadUsers);
+  const u = admin.users || [], inv = admin.invited;
+  const rows = u.map(r => `<tr><td>${r.name ? `<b>${esc(r.name)}</b><div class="small muted">@${esc(r.username)}</div>` : '<span class="muted">Not signed in yet</span>'}</td>
+    <td class="small">${esc(r.email)}${r.admin ? ' <span class="chip ok">Admin</span>' : ''}${r.access === false ? ' <span class="chip bad">Not on access list</span>' : ''}</td>
+    <td class="small">${r.joined_at ? 'Joined ' + esc(fmtDay(r.joined_at.slice(0, 10))) : 'Invited ' + esc(fmtDay(r.invited_at.slice(0, 10)))}</td>
+    <td>${r.admin ? '' : `${r.joined_at ? '' : `<a class="link small" href="${esc(inviteMail(r.email))}">Resend</a> `}<button class="link danger-link small" data-act="rmUser" data-email="${esc(r.email)}">Remove</button>`}</td></tr>`).join('');
+  return `<h1>Users</h1>
+  <div class="panel"><h2>Invite someone</h2>
+    <form id="inviteForm" class="form" autocomplete="off" novalidate><label>Email address<input name="email" type="email" inputmode="email" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="254" required></label><button class="primary">Add to access list</button></form>
+    ${inv ? `<div class="panel banner"><b>${esc(inv)} can now sign in.</b> Send them the invitation from your own email. <a class="primary btnlink" href="${esc(inviteMail(inv))}">Write the invitation email</a></div>` : ''}
+    <p class="small muted">Only people on this list can open Budget. Each person gets their own private, encrypted budget. You can't see theirs and they can't see yours.</p></div>
+  ${admin.err ? `<div class="panel banner"><b>Problem:</b> ${esc(admin.err)}</div>` : ''}
+  ${!admin.accessOk ? '<div class="panel banner"><b>Couldn’t read the Cloudflare access list.</b> The list below is from Budget’s records and may not match who can actually sign in.</div>' : ''}
+  <div class="panel scroll">${admin.busy && !u.length ? '<p class="muted">Loading…</p>' : u.length ? `<table><tr><th>Person</th><th>Email</th><th>Status</th><th></th></tr>${rows}</table>` : '<p class="muted">Nobody invited yet.</p>'}
+    <p class="small muted">Removing someone takes them off the access list and signs them out everywhere. Their own budget stays on their devices; they lose access to the app.</p></div>`;
+}
 function vSecurity() {
   const s = settings();
   return `<h1>Security</h1>
-  <div class="panel"><p class="small">Encryption: AES-256-GCM. A random data key is locked by your passphrase (PBKDF2-SHA256, ${KDF_ITER.toLocaleString()} rounds) and separately by your recovery key. The app has no network access. It locks when hidden and after inactivity, wiping the key and decrypted data from memory.</p>
+  <div class="panel"><p class="small">Encryption: AES-256-GCM. A random data key is locked by your passphrase (PBKDF2-SHA256, ${KDF_ITER.toLocaleString()} rounds) and separately by your recovery key. Your budget data never leaves your devices.${signedIn ? ' The app only talks to its own server for your name and username.' : ''} It locks when hidden and after inactivity, wiping the key and decrypted data from memory.</p>
   <form id="lockSet" class="form"><label>Auto-lock after (minutes)<input name="autoLockMinutes" inputmode="numeric" value="${s.autoLockMinutes ?? 5}"></label>
     <label>Grace when switching apps (seconds, 0 = lock immediately)<input name="lockGraceSeconds" inputmode="numeric" value="${s.lockGraceSeconds ?? 0}"></label><button>Save</button></form></div>
   <div class="panel"><h2>Change passphrase</h2><form id="pwForm" class="form" autocomplete="off">
@@ -1432,10 +1523,26 @@ document.addEventListener('click', async e => {
   if (ui.pop && !e.target.closest('.pop')) { ui.pop = null; render(); if (!t) return; }
   if (!t) return;
   if (t.dataset.tab) { view = t.dataset.tab; subview.closed = null; ui.pop = null; ui.drawer = false; render(); scrollTo(0, 0); return; }
-  if (t.dataset.sub) { view = 'more'; subview.more = t.dataset.sub; ui.pop = null; ui.drawer = false; render(); scrollTo(0, 0); return; }
+  if (t.dataset.sub) { if (t.dataset.sub === 'users') admin.users = null; view = 'more'; subview.more = t.dataset.sub; ui.pop = null; ui.drawer = false; render(); scrollTo(0, 0); return; }
   const a = t.dataset.act, id = t.dataset.id;
   if (t.closest('.pop')) ui.pop = null;
   if (a === 'lock') lock('Locked.');
+  else if (a === 'rmUser') {
+    const em = t.dataset.email; if (!confirm(`Remove ${em}? They will be signed out and lose access to Budget.`)) return;
+    t.disabled = true;
+    try { await api('DELETE', '/api/admin/users/' + encodeURIComponent(em)); if (admin.invited === em) admin.invited = null; toast(`${em} removed.`); }
+    catch (err) { toast(err.message); }
+    return loadUsers();
+  }
+  else if (a === 'startBlank') mutate(d => {
+    const G = {'Income': ['Salary', 'Other income'], 'Fixed': ['Rent or mortgage', 'Council tax', 'Energy', 'Water', 'Phone and broadband', 'Insurance', 'Subscriptions'],
+      'Variable essentials': ['Groceries', 'Transport'], 'Discretionary': ['Eating out', 'Shopping', 'Travel and leisure'], 'Debt & BNPL': ['Loan and card repayments'],
+      'Sinking funds': ['Irregular costs'], 'Savings & investing': ['Emergency fund', 'Savings']};
+    const t = nowIso();
+    Object.entries(G).forEach(([group, names]) => names.forEach(name => d.categories.push({id: newId(), updatedAt: t, group, name, budget: 0, expected: null, status: 'Active', lastPayment: null, note: ''})));
+    if (!d.settings.length) d.settings.push({id: 'settings', updatedAt: t, income: 0, month: todayStr().slice(0, 7), status: 'Provisional', barclaysBalance: 0, amexBalance: 0, balancesAsAt: todayStr(), barclaysStart: 0, amexStart: 0, rainyDay: 0, threshold: 50, tolerance: 1, matchWindow: 3, efMonths: 3});
+    Object.assign(d.settings[0], {builtinAccounts: false, updatedAt: t});
+  }, 'Blank budget ready. Set your monthly figures on Budget.');
   else if (a === 'goImport') { view = 'more'; subview.more = 'import'; render(); }
   else if (a === 'salary') mutate(() => { const s = settings(); s.incomeReceived = t.checked ? (s.income || 0) : null; touch(s); }, t.checked ? 'Salary ticked. Update your Barclays balance when it shows.' : null);
   else if (a === 'qMerchant') { const f = $('#quickForm'); f.item.value = t.dataset.item; applyGuess(f, {category: t.dataset.cat, account: t.dataset.acct}); if (!f.amount.value) f.amount.focus(); }
@@ -1447,7 +1554,7 @@ document.addEventListener('click', async e => {
   else if (a === 'tickFound') { const found = billMatches(); mutate(d => found.forEach(f => setPaid(d, f.p.id, true, f.amount)), `Ticked ${found.length} bills.`); }
   else if (a === 'closeMonth') {
     const s = settings(), cur = s.month, next = addMonths(cur, 1), todo = closeTodo();
-    if (!confirm(`${todo.length ? `Still open: ${todo.join(', ')}.\n\n` : ''}Close ${monthLabel(cur)} and start ${monthLabel(next)}? Opening balances become Barclays ${money(s.barclaysBalance)} and Amex ${money(s.amexBalance)}.`)) return;
+    if (!confirm(`${todo.length ? `Still open: ${todo.join(', ')}.\n\n` : ''}Close ${monthLabel(cur)} and start ${monthLabel(next)}? ${legacyAccts() ? `Opening balances become Barclays ${money(s.barclaysBalance)} and Amex ${money(s.amexBalance)}.` : ''}`)) return;
     await mutate(() => Object.assign(s, {month: next, status: 'Provisional', barclaysStart: s.barclaysBalance, amexStart: s.amexBalance, incomeReceived: null,
       closed: [...(s.closed || []), {month: cur, at: nowIso()}], updatedAt: nowIso()}), `Closed ${monthLabel(cur)}. Started ${monthLabel(next)}.`);
     subview.closed = monthLabel(cur); render(); scrollTo(0, 0);
@@ -1497,7 +1604,7 @@ document.addEventListener('click', async e => {
   else if (a === 'setStatus') mutate(() => { settings().status = t.dataset.v; touch(settings()); });
   else if (a === 'rollover') {
     const s = settings(), next = addMonths(s.month, 1);
-    if (!confirm(`Start ${monthLabel(next)}? Opening balances become Barclays ${money(s.barclaysBalance)} and Amex ${money(s.amexBalance)}.`)) return;
+    if (!confirm(`Start ${monthLabel(next)}? ${legacyAccts() ? `Opening balances become Barclays ${money(s.barclaysBalance)} and Amex ${money(s.amexBalance)}.` : ''}`)) return;
     mutate(() => Object.assign(s, {month: next, status: 'Provisional', barclaysStart: s.barclaysBalance, amexStart: s.amexBalance, incomeReceived: null, updatedAt: nowIso()}), `Started ${monthLabel(next)}.`);
   }
   else if (a === 'wipe') {
@@ -1535,6 +1642,15 @@ document.addEventListener('submit', async e => {
   if (!session) return;
   const f = e.target; if (f.id === 'lockForm') return;
   e.preventDefault();
+  if (f.id === 'profileEdit') { if (await saveProfile(f)) { toast('Profile saved.'); render(); } return; }
+  if (f.id === 'inviteForm') {
+    const email = String(f.elements.namedItem('email').value || '').trim().toLowerCase();
+    if (!RX_EMAIL.test(email)) return toast('Enter a valid email address.');
+    const btn = f.querySelector('button'); btn.disabled = true;
+    try { const j = await api('POST', '/api/admin/users', {email}); admin.invited = email; toast(j.already ? `${email} was already invited. Access list checked.` : `${email} added.`); }
+    catch (err) { toast(err.message); }
+    btn.disabled = false; return loadUsers();
+  }
   const fd = Object.fromEntries(new FormData(f));
   if (f.id === 'logForm') {
     const amount = num(fd.amount); if (amount === null) return toast('Enter an amount.');
@@ -1575,4 +1691,4 @@ document.addEventListener('submit', async e => {
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 if (window.top !== window.self) $('#root').innerHTML = '<div class="lock"><div class="panel"><h1>Opened inside another page</h1><p>For your safety Budget only runs in its own window. Open it directly from its address.</p></div></div>';
 else if (!window.isSecureContext || !crypto.subtle) $('#root').innerHTML = '<div class="lock"><div class="panel"><h1>Cannot start securely</h1><p>This browser context has no secure crypto. Open the app over HTTPS.</p></div></div>';
-else { readAddLink(); renderLock(); }
+else { readAddLink(); start(); }
